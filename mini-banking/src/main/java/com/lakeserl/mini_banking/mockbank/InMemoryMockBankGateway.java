@@ -1,5 +1,6 @@
 package com.lakeserl.mini_banking.mockbank;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -12,17 +13,30 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import com.lakeserl.mini_banking.shared.domain.Money;
 
 @Component
+@Profile("!prod")
 public class InMemoryMockBankGateway implements MockBankGateway {
 
+	private final Clock clock;
 	private final Map<String, VerificationStatus> presetDepositStatuses = new ConcurrentHashMap<>();
 	private final Map<UUID, PayoutStatus> presetPayoutStatuses = new ConcurrentHashMap<>();
 	private final Map<String, BankTransaction> transactions = new ConcurrentHashMap<>();
 	private final List<BankStatementEntry> injectedStatementEntries = new CopyOnWriteArrayList<>();
+
+	@Autowired
+	public InMemoryMockBankGateway(Clock clock) {
+		this.clock = Objects.requireNonNull(clock, "clock must not be null");
+	}
+
+	public InMemoryMockBankGateway() {
+		this(Clock.systemUTC());
+	}
 
 	public void presetDeposit(String bankReference, VerificationStatus status) {
 		presetDepositStatuses.put(bankReference, status);
@@ -38,12 +52,8 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 		Objects.requireNonNull(amount, "amount must not be null");
 		Objects.requireNonNull(status, "status must not be null");
 		Objects.requireNonNull(recordedAt, "recordedAt must not be null");
-		String bankReference = payoutBankReference(withdrawalId);
-		String reason = switch (status) {
-			case SUCCESS -> null;
-			case REJECTED -> "Mock bank rejected payout";
-			case TIMEOUT -> "Bank payout timeout";
-		};
+		String bankReference = MockBankDecisionRules.payoutBankReference(withdrawalId);
+		String reason = MockBankDecisionRules.recordedPayoutReason(status);
 		transactions.put(bankReference, new BankTransaction(bankReference, "PAYOUT", withdrawalId, amount,
 				status.name(), reason, recordedAt));
 	}
@@ -62,60 +72,43 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 
 	@Override
 	public DepositVerificationResult verifyDeposit(UUID depositId, Money amount, String bankReference) {
+		Objects.requireNonNull(depositId, "depositId must not be null");
+		Objects.requireNonNull(amount, "amount must not be null");
 		Objects.requireNonNull(bankReference, "bankReference must not be null");
-		VerificationStatus status = presetDepositStatuses.getOrDefault(bankReference, VerificationStatus.SUCCESS);
-		DepositVerificationResult result = switch (status) {
-			case SUCCESS -> DepositVerificationResult.success(bankReference);
-			case REJECTED -> DepositVerificationResult.rejected("Mock bank rejected deposit: " + bankReference);
-			case TIMEOUT -> DepositVerificationResult.timeout();
-		};
-		transactions.put(bankReference, new BankTransaction(bankReference, "DEPOSIT", depositId, amount,
-				result.status().name(), result.reason(), Instant.now()));
-		return result;
+		BankTransaction tx = transactions.compute(bankReference, (ref, existing) -> {
+			if (existing != null && MockBankDecisionRules.isTerminalStatus(existing.status())) {
+				return existing;
+			}
+			VerificationStatus status = presetDepositStatuses.getOrDefault(ref, VerificationStatus.SUCCESS);
+			DepositVerificationResult result = MockBankDecisionRules.depositResult(status, ref);
+			return new BankTransaction(ref, "DEPOSIT", depositId, amount,
+					result.status().name(), result.reason(), clock.instant());
+		});
+		return MockBankDecisionRules.toDepositResult(tx);
 	}
 
 	@Override
 	public PayoutResult payout(UUID withdrawalId, Money amount, String bankAccount) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
-		String bankReference = payoutBankReference(withdrawalId);
+		String bankReference = MockBankDecisionRules.payoutBankReference(withdrawalId);
 		// Freeze ONLY terminal payout outcomes (SUCCESS/REJECTED) so TIMEOUT remains retryable.
 		BankTransaction tx = transactions.compute(bankReference, (ref, existing) -> {
-			if (existing != null && ("SUCCESS".equals(existing.status()) || "REJECTED".equals(existing.status()))) {
+			if (existing != null && MockBankDecisionRules.isTerminalStatus(existing.status())) {
 				return existing;
 			}
 			PayoutStatus status = presetPayoutStatuses.getOrDefault(withdrawalId, PayoutStatus.SUCCESS);
-			PayoutResult result = switch (status) {
-				case SUCCESS -> PayoutResult.success(ref);
-				case REJECTED -> PayoutResult.rejected("Mock bank rejected payout to " + maskAccount(bankAccount));
-				case TIMEOUT -> PayoutResult.timeout();
-			};
+			PayoutResult result = MockBankDecisionRules.payoutResult(status, ref, bankAccount);
 			return new BankTransaction(ref, "PAYOUT", withdrawalId, amount,
-					result.status().name(), result.reason(), Instant.now());
+					result.status().name(), result.reason(), clock.instant());
 		});
-		return switch (tx.status()) {
-			case "SUCCESS" -> PayoutResult.success(tx.bankReference());
-			case "REJECTED" -> PayoutResult.rejected(tx.reason());
-			case "TIMEOUT" -> PayoutResult.timeout();
-			default -> throw new IllegalStateException("Unexpected bank payout status: " + tx.status());
-		};
+		return MockBankDecisionRules.toPayoutResult(tx);
 	}
 
 	@Override
 	public Optional<BankTransaction> findPayout(UUID withdrawalId) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
-		return findTransaction(payoutBankReference(withdrawalId));
-	}
-
-	private static String payoutBankReference(UUID withdrawalId) {
-		return "BANK-PAY-" + withdrawalId;
-	}
-
-	private static String maskAccount(String bankAccount) {
-		if (bankAccount == null || bankAccount.length() <= 4) {
-			return "****";
-		}
-		return "****" + bankAccount.substring(bankAccount.length() - 4);
+		return findTransaction(MockBankDecisionRules.payoutBankReference(withdrawalId));
 	}
 
 	@Override

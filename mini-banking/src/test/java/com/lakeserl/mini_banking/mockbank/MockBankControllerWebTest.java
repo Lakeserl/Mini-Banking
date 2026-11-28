@@ -1,8 +1,13 @@
 package com.lakeserl.mini_banking.mockbank;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -11,7 +16,10 @@ import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -27,6 +35,7 @@ import com.lakeserl.mini_banking.shared.security.SecurityConfig;
 
 @WebMvcTest(controllers = MockBankController.class)
 @Import({ SecurityConfig.class, ApiExceptionHandler.class })
+@ExtendWith(OutputCaptureExtension.class)
 class MockBankControllerWebTest {
 
 	@Autowired
@@ -54,7 +63,8 @@ class MockBankControllerWebTest {
 	}
 
 	@Test
-	void adminCanQueryExistingOrMissingMockBankTransaction() throws Exception {
+	void adminCanQueryExistingOrMissingMockBankTransactionWithAuditLogAndNoBankAccountField(CapturedOutput output)
+			throws Exception {
 		String adminId = UUID.randomUUID().toString();
 		UUID txId = UUID.randomUUID();
 		when(mockBankGateway.findTransaction("BANK-REF-1")).thenReturn(Optional.of(new BankTransaction(
@@ -66,11 +76,34 @@ class MockBankControllerWebTest {
 								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.bankReference").value("BANK-REF-1"))
-				.andExpect(jsonPath("$.transactionId").value(txId.toString()));
+				.andExpect(jsonPath("$.transactionId").value(txId.toString()))
+				.andExpect(jsonPath("$.bankAccount").doesNotExist());
+
+		assertThat(output.getOut())
+				.contains("READ_MOCK_BANK_TRANSACTION")
+				.contains("adminId=" + adminId)
+				.contains("bankReference=BANK-REF-1")
+				.doesNotContain("250000");
 
 		mockMvc.perform(get("/api/mock-bank/transactions/BANK-REF-MISSING")
 						.with(jwt().jwt(j -> j.subject(adminId))
 								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
 				.andExpect(status().isNotFound());
+	}
+
+	@Test
+	void mockBankEndpointIsStrictlyReadOnlyAndRejectsWriteMethods() throws Exception {
+		String adminId = UUID.randomUUID().toString();
+		var adminJwt = jwt().jwt(j -> j.subject(adminId))
+				.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"));
+
+		mockMvc.perform(post("/api/mock-bank/transactions/BANK-REF-1").with(adminJwt))
+				.andExpect(status().isMethodNotAllowed());
+		mockMvc.perform(put("/api/mock-bank/transactions/BANK-REF-1").with(adminJwt))
+				.andExpect(status().isMethodNotAllowed());
+		mockMvc.perform(patch("/api/mock-bank/transactions/BANK-REF-1").with(adminJwt))
+				.andExpect(status().isMethodNotAllowed());
+		mockMvc.perform(delete("/api/mock-bank/transactions/BANK-REF-1").with(adminJwt))
+				.andExpect(status().isMethodNotAllowed());
 	}
 }
