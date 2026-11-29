@@ -2,6 +2,7 @@ package com.lakeserl.mini_banking.reconciliation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -12,19 +13,24 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import com.lakeserl.mini_banking.PostgresDataTest;
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
+import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.mockbank.InMemoryMockBankGateway;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.BankStatementEntry;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.PayoutStatus;
+import com.lakeserl.mini_banking.query.api.QueryRepository;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService;
 import com.lakeserl.mini_banking.reconciliation.ReconciliationIssueRepository.ReconciliationIssue;
 import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.Money;
+import com.lakeserl.mini_banking.transfer.infrastructure.TransferSagaStateStore;
 import com.lakeserl.mini_banking.wallet.command.WalletCommandHandler;
 import com.lakeserl.mini_banking.wallet.infrastructure.WalletRepository;
 import com.lakeserl.mini_banking.withdrawal.command.WithdrawalCommandHandler;
@@ -67,6 +73,24 @@ class ReconciliationPostgresTest {
 
 	@Autowired
 	InMemoryMockBankGateway mockBank;
+
+	@Autowired
+	LedgerQueryRepository ledgerQuery;
+
+	@Autowired
+	TransferSagaStateStore sagaStateStore;
+
+	@Autowired
+	QueryRepository queryRepository;
+
+	@Autowired
+	Clock clock;
+
+	@Autowired
+	ObjectProvider<ProjectionRebuildService> rebuildServiceProvider;
+
+	@Autowired
+	ObjectProvider<PlatformTransactionManager> txManagerProvider;
 
 	@BeforeEach
 	void clean() {
@@ -243,6 +267,84 @@ class ReconciliationPostgresTest {
 
 		// Cleanup synthetic entries so shared container remains balanced
 		jdbc.update("DELETE FROM ledger_entries WHERE transaction_id = ?", flappingTx);
+	}
+
+	@Test
+	void projectionAuditRunsInRepeatableReadReadOnlyTxDetectsAllMismatchesFlapReopensAndRespectsPostRebuildCooldown() {
+		UUID walletMissing = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		UUID walletLag = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		depositCommands.deposit(UUID.randomUUID(), walletLag, Money.vnd(200_000), "RECON-LAG-" + UUID.randomUUID());
+		UUID walletAhead = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		UUID walletDrift = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		depositCommands.deposit(UUID.randomUUID(), walletDrift, Money.vnd(300_000), "RECON-DRIFT-" + UUID.randomUUID());
+		UUID orphanWallet = UUID.randomUUID();
+		rebuildService.rebuildAll();
+
+		// 1. Post-rebuild cooldown (300s) skips checks right after rebuildAll()
+		InternalReconciliationService cooldownAware = new InternalReconciliationService(
+				ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository, clock,
+				false, 500, 300L, 300L, 300L, 5000, 60_000L, rebuildServiceProvider, txManagerProvider);
+		jdbc.update("UPDATE wallet_balances SET balance = balance - 1000 WHERE wallet_id = ?", walletDrift);
+		assertThat(cooldownAware.run().issuesOpened()).isZero();
+		jdbc.update("UPDATE wallet_balances SET balance = balance + 1000 WHERE wallet_id = ?", walletDrift);
+
+		// 2. Induce all 5 mismatch types on real PostgreSQL 16 (events table is append-only, so advance clock past 300s grace):
+		OffsetDateTime staleTs = OffsetDateTime.ofInstant(Instant.now().minusSeconds(600), ZoneOffset.UTC);
+		// a) MISSING_IN_PROJECTION
+		jdbc.update("DELETE FROM wallet_balances WHERE wallet_id = ?", walletMissing);
+		// b) PROJECTION_VERSION_LAG
+		jdbc.update("UPDATE wallet_balances SET aggregate_version = 1 WHERE wallet_id = ?", walletLag);
+		// c) PROJECTION_VERSION_AHEAD (immediate, no grace)
+		jdbc.update("UPDATE wallet_balances SET aggregate_version = 99 WHERE wallet_id = ?", walletAhead);
+		// d) PROJECTION_DRIFT (balance + status, immediate)
+		jdbc.update("UPDATE wallet_balances SET balance = 250000, status = 'LOCKED' WHERE wallet_id = ?", walletDrift);
+		// e) MISSING_IN_EVENT_STORE orphan row (immediate)
+		jdbc.update("""
+				INSERT INTO wallet_balances (wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at)
+				VALUES (?, ?, 'VND', 10000, 'ACTIVE', 1, ?)
+				""", orphanWallet, UUID.randomUUID(), staleTs);
+
+		// At current time (within 300s grace): immediate anomalies open, fresh lag/missing stay quiet
+		internalReconciliation.run();
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletMissing)).isEmpty();
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletLag)).isEmpty();
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletAhead))
+				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("PROJECTION_VERSION_AHEAD"));
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletDrift))
+				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("PROJECTION_DRIFT"));
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + orphanWallet))
+				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("MISSING_IN_EVENT_STORE"));
+
+		// Past 300s projection lag grace (real REPEATABLE READ READ ONLY TX + post-TX writes): lag & missing now open
+		InternalReconciliationService futureClockAudit = new InternalReconciliationService(
+				ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository,
+				Clock.fixed(Instant.now().plusSeconds(600), ZoneOffset.UTC),
+				false, 500, 300L, 0L, 300L, 5000, 60_000L, rebuildServiceProvider, txManagerProvider);
+		futureClockAudit.run();
+
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletMissing))
+				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("MISSING_IN_PROJECTION"));
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletLag))
+				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("PROJECTION_VERSION_LAG"));
+
+		// 3. Fix walletDrift -> next run auto-resolves as SYSTEM_RECONCILIATION (also writes AFTER read-only TX closes)
+		jdbc.update("UPDATE wallet_balances SET balance = 300000, status = 'ACTIVE' WHERE wallet_id = ?", walletDrift);
+		internalReconciliation.run();
+		List<ReconciliationIssue> afterAutoResolve = findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletDrift);
+		assertThat(afterAutoResolve).hasSize(1);
+		assertThat(afterAutoResolve.getFirst().status()).isEqualTo(ReconciliationIssueStatus.RESOLVED);
+		assertThat(afterAutoResolve.getFirst().resolvedBy()).isEqualTo(BankReconciliationService.AUTO_RESOLVED_BY);
+
+		// 4. Flap: re-corrupt walletDrift with IDENTICAL details -> MUST reopen a 2nd OPEN issue!
+		jdbc.update("UPDATE wallet_balances SET balance = 250000, status = 'LOCKED' WHERE wallet_id = ?", walletDrift);
+		internalReconciliation.run();
+		List<ReconciliationIssue> afterFlap = findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletDrift);
+		assertThat(afterFlap).hasSize(2);
+		assertThat(afterFlap.getLast().status()).isEqualTo(ReconciliationIssueStatus.OPEN);
+
+		// Cleanup synthetic corruptions so shared container stays consistent
+		jdbc.update("DELETE FROM wallet_balances WHERE wallet_id = ?", orphanWallet);
+		rebuildService.rebuildAll();
 	}
 
 	private void backdateTransactionHistory(UUID transactionId, Instant ts) {

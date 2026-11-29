@@ -1,7 +1,9 @@
 package com.lakeserl.mini_banking.reconciliation;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -10,6 +12,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,11 +21,15 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository.ClearingTxNet;
 import com.lakeserl.mini_banking.query.api.QueryRepository;
 import com.lakeserl.mini_banking.query.api.QueryRepository.WalletBalanceRow;
+import com.lakeserl.mini_banking.query.api.QueryRepository.WalletEventSummary;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService;
 import com.lakeserl.mini_banking.transfer.domain.TransferStatus;
 import com.lakeserl.mini_banking.transfer.infrastructure.TransferSagaStateStore;
@@ -44,11 +51,21 @@ public class InternalReconciliationService {
 	public static final int DEFAULT_WALLET_BATCH_SIZE = 500;
 	public static final long DEFAULT_CLEARING_GRACE_SECONDS = 300L;
 	public static final long DEFAULT_POST_REBUILD_GRACE_SECONDS = 300L;
+	public static final long DEFAULT_PROJECTION_LAG_GRACE_SECONDS = 300L;
+	public static final int DEFAULT_MAX_WALLETS_PER_RUN = 5000;
+	public static final long DEFAULT_MAX_DURATION_MS = 60_000L;
 	private static final String CLEARING_TX_KEY_PREFIX = "CLEARING_NON_ZERO:TX:";
+	private static final String BALANCE_MISMATCH_KEY_PREFIX = "BALANCE_MISMATCH:";
 	private static final Logger log = LoggerFactory.getLogger(InternalReconciliationService.class);
 	private static final String CLEARING_ACCOUNT = "TRANSFER_CLEARING";
 
 	public record ReconciliationRunResult(String runType, int issuesOpened, Instant checkedAt) {
+	}
+
+	private record DetectedIssue(String dedupeKey, Map<String, Object> details) {
+	}
+
+	private record ProjectionAuditResult(List<DetectedIssue> issuesToOpen, Set<UUID> cleanWalletIds, boolean truncated) {
 	}
 
 	private final LedgerQueryRepository ledgerQuery;
@@ -61,7 +78,11 @@ public class InternalReconciliationService {
 	private final int walletBatchSize;
 	private final long clearingGraceSeconds;
 	private final long postRebuildGraceSeconds;
+	private final long projectionLagGraceSeconds;
+	private final int maxWalletsPerRun;
+	private final long maxDurationMs;
 	private final ObjectProvider<ProjectionRebuildService> rebuildServiceProvider;
+	private final ObjectProvider<PlatformTransactionManager> transactionManagerProvider;
 	private final JsonMapper mapper = JsonMapper.builder().build();
 
 	@Autowired
@@ -76,7 +97,11 @@ public class InternalReconciliationService {
 			@Value("${reconciliation.internal.wallet-batch-size:" + DEFAULT_WALLET_BATCH_SIZE + "}") int walletBatchSize,
 			@Value("${reconciliation.internal.clearing-grace-seconds:" + DEFAULT_CLEARING_GRACE_SECONDS + "}") long clearingGraceSeconds,
 			@Value("${reconciliation.internal.post-rebuild-grace-seconds:" + DEFAULT_POST_REBUILD_GRACE_SECONDS + "}") long postRebuildGraceSeconds,
-			ObjectProvider<ProjectionRebuildService> rebuildServiceProvider) {
+			@Value("${reconciliation.internal.projection-lag-grace-seconds:" + DEFAULT_PROJECTION_LAG_GRACE_SECONDS + "}") long projectionLagGraceSeconds,
+			@Value("${reconciliation.internal.max-wallets-per-run:" + DEFAULT_MAX_WALLETS_PER_RUN + "}") int maxWalletsPerRun,
+			@Value("${reconciliation.internal.max-duration-ms:" + DEFAULT_MAX_DURATION_MS + "}") long maxDurationMs,
+			ObjectProvider<ProjectionRebuildService> rebuildServiceProvider,
+			ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
 		this.ledgerQuery = Objects.requireNonNull(ledgerQuery, "ledgerQuery");
 		this.sagaStateStore = Objects.requireNonNull(sagaStateStore, "sagaStateStore");
 		this.queryRepository = Objects.requireNonNull(queryRepository, "queryRepository");
@@ -95,11 +120,45 @@ public class InternalReconciliationService {
 			throw new IllegalArgumentException(
 					"reconciliation.internal.post-rebuild-grace-seconds must be >= 0, got " + postRebuildGraceSeconds);
 		}
+		if (projectionLagGraceSeconds < 0) {
+			throw new IllegalArgumentException(
+					"reconciliation.internal.projection-lag-grace-seconds must be >= 0, got " + projectionLagGraceSeconds);
+		}
+		if (maxWalletsPerRun <= 0) {
+			throw new IllegalArgumentException(
+					"reconciliation.internal.max-wallets-per-run must be positive, got " + maxWalletsPerRun);
+		}
+		if (maxDurationMs <= 0) {
+			throw new IllegalArgumentException(
+					"reconciliation.internal.max-duration-ms must be positive, got " + maxDurationMs);
+		}
 		this.schedulerEnabled = schedulerEnabled;
 		this.walletBatchSize = walletBatchSize;
 		this.clearingGraceSeconds = clearingGraceSeconds;
 		this.postRebuildGraceSeconds = postRebuildGraceSeconds;
+		this.projectionLagGraceSeconds = projectionLagGraceSeconds;
+		this.maxWalletsPerRun = maxWalletsPerRun;
+		this.maxDurationMs = maxDurationMs;
 		this.rebuildServiceProvider = rebuildServiceProvider;
+		this.transactionManagerProvider = transactionManagerProvider;
+	}
+
+	public InternalReconciliationService(
+			LedgerQueryRepository ledgerQuery,
+			TransferSagaStateStore sagaStateStore,
+			QueryRepository queryRepository,
+			WalletRepository walletRepository,
+			ReconciliationIssueRepository issueRepository,
+			Clock clock,
+			boolean schedulerEnabled,
+			int walletBatchSize,
+			long clearingGraceSeconds,
+			long postRebuildGraceSeconds,
+			ObjectProvider<ProjectionRebuildService> rebuildServiceProvider) {
+		this(ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository, clock,
+				schedulerEnabled, walletBatchSize, clearingGraceSeconds, postRebuildGraceSeconds,
+				DEFAULT_PROJECTION_LAG_GRACE_SECONDS, DEFAULT_MAX_WALLETS_PER_RUN, DEFAULT_MAX_DURATION_MS,
+				rebuildServiceProvider, null);
 	}
 
 	public InternalReconciliationService(
@@ -166,43 +225,240 @@ public class InternalReconciliationService {
 
 		opened += reconcileClearingTransactions(checkedAt);
 
-		UUID afterWalletId = null;
-		while (true) {
-			List<WalletBalanceRow> batch = queryRepository.findBalancesBatch(afterWalletId, walletBatchSize);
-			if (batch.isEmpty()) {
-				break;
+		ProjectionAuditResult audit = executeInReadOnlyRepeatableRead(
+				() -> auditWalletProjectionsReadOnly(checkedAt));
+		if (audit.truncated()) {
+			log.warn("Wallet projection audit reached run budget (maxWalletsPerRun={}, maxDurationMs={}); remaining wallets deferred to next run",
+					maxWalletsPerRun, maxDurationMs);
+		}
+
+		// All issue writes execute AFTER the read-only REPEATABLE READ transaction has closed.
+		for (DetectedIssue issue : audit.issuesToOpen()) {
+			if (openIssue(ReconciliationIssueType.BALANCE_MISMATCH, issue.dedupeKey(), issue.details(), checkedAt)) {
+				opened++;
 			}
-			for (WalletBalanceRow projected : batch) {
-				Optional<Wallet> replayedOpt = walletRepository.load(projected.walletId());
-				if (replayedOpt.isEmpty()) {
-					if (openIssue(ReconciliationIssueType.BALANCE_MISMATCH, "BALANCE_MISMATCH:" + projected.walletId(),
-							Map.of("walletId", projected.walletId().toString(), "reason", "Missing in event store"),
-							checkedAt)) {
-						opened++;
+		}
+
+		if (!audit.cleanWalletIds().isEmpty()) {
+			List<String> openBalanceKeys = issueRepository
+					.findOpenDedupeKeysByType(ReconciliationIssueType.BALANCE_MISMATCH);
+			for (String key : openBalanceKeys) {
+				if (key != null && key.startsWith(BALANCE_MISMATCH_KEY_PREFIX)) {
+					String rawId = key.substring(BALANCE_MISMATCH_KEY_PREFIX.length());
+					try {
+						UUID walletId = UUID.fromString(rawId);
+						if (audit.cleanWalletIds().contains(walletId)) {
+							issueRepository.resolveOpenByDedupeKey(key, BankReconciliationService.AUTO_RESOLVED_BY,
+									"Auto-resolved: wallet projection matches event store", checkedAt);
+						}
+					} catch (IllegalArgumentException ignored) {
+						// Ignore non-UUID dedupe keys.
 					}
-					continue;
-				}
-				Wallet replayed = replayedOpt.get();
-				if (projected.version() == replayed.committedVersion()
-						&& projected.balance() != replayed.balance().amount()) {
-					if (openIssue(ReconciliationIssueType.BALANCE_MISMATCH, "BALANCE_MISMATCH:" + projected.walletId(),
-							Map.of("walletId", projected.walletId().toString(),
-									"version", projected.version(),
-									"projectedBalance", projected.balance(),
-									"replayedBalance", replayed.balance().amount()),
-							checkedAt)) {
-						opened++;
-					}
 				}
 			}
-			if (batch.size() < walletBatchSize) {
-				break;
-			}
-			afterWalletId = batch.getLast().walletId();
 		}
 
 		log.info("Internal reconciliation completed: issuesOpened={}", opened);
 		return new ReconciliationRunResult("INTERNAL", opened, checkedAt);
+	}
+
+	private ProjectionAuditResult auditWalletProjectionsReadOnly(Instant checkedAt) {
+		Instant auditStartedAt = clock.instant();
+		Instant lagCutoff = checkedAt.minusSeconds(projectionLagGraceSeconds);
+		List<DetectedIssue> issues = new ArrayList<>();
+		Set<UUID> cleanWalletIds = new LinkedHashSet<>();
+		Set<UUID> seenEventWalletIds = new LinkedHashSet<>();
+		int inspected = 0;
+		boolean truncated = false;
+
+		UUID afterEventWalletId = null;
+		while (true) {
+			if (hasReachedBudget(inspected, auditStartedAt)) {
+				truncated = true;
+				break;
+			}
+			int remaining = maxWalletsPerRun - inspected;
+			int fetchLimit = Math.min(walletBatchSize, remaining);
+			List<WalletEventSummary> eventBatch = queryRepository.findWalletEventSummariesBatch(afterEventWalletId,
+					fetchLimit);
+			if (eventBatch.isEmpty()) {
+				break;
+			}
+			List<UUID> batchIds = eventBatch.stream().map(WalletEventSummary::walletId).toList();
+			Map<UUID, WalletBalanceRow> projectedById = queryRepository.findBalancesByIds(batchIds);
+
+			for (WalletEventSummary summary : eventBatch) {
+				if (hasReachedBudget(inspected, auditStartedAt)) {
+					truncated = true;
+					break;
+				}
+				inspected++;
+				UUID walletId = summary.walletId();
+				seenEventWalletIds.add(walletId);
+				WalletBalanceRow projected = projectedById.get(walletId);
+				if (projected == null) {
+					if (!summary.maxOccurredAt().isAfter(lagCutoff)) {
+						issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
+								missingInProjectionDetails(summary)));
+					}
+					continue;
+				}
+				if (projected.version() > summary.maxVersion()) {
+					issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
+							versionAheadDetails(summary, projected)));
+					continue;
+				}
+				if (projected.version() < summary.maxVersion()) {
+					if (!summary.maxOccurredAt().isAfter(lagCutoff)) {
+						issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
+								versionLagDetails(summary, projected)));
+					}
+					continue;
+				}
+				Optional<Wallet> replayedOpt = walletRepository.load(walletId);
+				if (replayedOpt.isEmpty()) {
+					issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
+							missingInEventStoreDetails(projected)));
+					continue;
+				}
+				Wallet replayed = replayedOpt.get();
+				if (replayed.committedVersion() != projected.version()
+						|| projected.balance() != replayed.balance().amount()
+						|| !Objects.equals(projected.status(), replayed.status().name())
+						|| !Objects.equals(projected.ownerId(), replayed.ownerId())
+						|| !Objects.equals(projected.currency(), replayed.currency().name())) {
+					issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
+							projectionDriftDetails(projected, replayed)));
+				} else {
+					cleanWalletIds.add(walletId);
+				}
+			}
+
+			if (truncated || eventBatch.size() < fetchLimit) {
+				break;
+			}
+			afterEventWalletId = eventBatch.getLast().walletId();
+		}
+
+		if (!truncated) {
+			UUID afterProjectedId = null;
+			while (true) {
+				if (hasReachedBudget(inspected, auditStartedAt)) {
+					truncated = true;
+					break;
+				}
+				int remaining = maxWalletsPerRun - inspected;
+				int fetchLimit = Math.min(walletBatchSize, remaining);
+				List<WalletBalanceRow> projectedBatch = queryRepository.findBalancesBatch(afterProjectedId, fetchLimit);
+				if (projectedBatch.isEmpty()) {
+					break;
+				}
+				List<WalletBalanceRow> unseenRows = new ArrayList<>();
+				List<UUID> unseenIds = new ArrayList<>();
+				for (WalletBalanceRow row : projectedBatch) {
+					if (!seenEventWalletIds.contains(row.walletId())) {
+						unseenRows.add(row);
+						unseenIds.add(row.walletId());
+					}
+				}
+				if (!unseenIds.isEmpty()) {
+					Set<UUID> existingInEvents = queryRepository.findExistingWalletIdsInEvents(unseenIds);
+					for (WalletBalanceRow row : unseenRows) {
+						if (hasReachedBudget(inspected, auditStartedAt)) {
+							truncated = true;
+							break;
+						}
+						inspected++;
+						if (!existingInEvents.contains(row.walletId())) {
+							issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + row.walletId(),
+									missingInEventStoreDetails(row)));
+						}
+					}
+				}
+				if (truncated || projectedBatch.size() < fetchLimit) {
+					break;
+				}
+				afterProjectedId = projectedBatch.getLast().walletId();
+			}
+		}
+
+		return new ProjectionAuditResult(List.copyOf(issues), Set.copyOf(cleanWalletIds), truncated);
+	}
+
+	private boolean hasReachedBudget(int inspected, Instant auditStartedAt) {
+		if (inspected >= maxWalletsPerRun) {
+			return true;
+		}
+		long elapsedMs = Duration.between(auditStartedAt, clock.instant()).toMillis();
+		return elapsedMs >= maxDurationMs;
+	}
+
+	private <T> T executeInReadOnlyRepeatableRead(Supplier<T> action) {
+		PlatformTransactionManager txManager = (transactionManagerProvider != null)
+				? transactionManagerProvider.getIfAvailable()
+				: null;
+		if (txManager == null) {
+			return action.get();
+		}
+		TransactionTemplate tx = new TransactionTemplate(txManager);
+		tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+		tx.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+		tx.setReadOnly(true);
+		return tx.execute(status -> action.get());
+	}
+
+	private static Map<String, Object> missingInProjectionDetails(WalletEventSummary summary) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("walletId", summary.walletId().toString());
+		details.put("reason", "MISSING_IN_PROJECTION");
+		details.put("eventVersion", summary.maxVersion());
+		details.put("lastEventOccurredAt", summary.maxOccurredAt().toString());
+		return details;
+	}
+
+	private static Map<String, Object> versionAheadDetails(WalletEventSummary summary, WalletBalanceRow projected) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("walletId", summary.walletId().toString());
+		details.put("reason", "PROJECTION_VERSION_AHEAD");
+		details.put("projectedVersion", projected.version());
+		details.put("eventVersion", summary.maxVersion());
+		return details;
+	}
+
+	private static Map<String, Object> versionLagDetails(WalletEventSummary summary, WalletBalanceRow projected) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("walletId", summary.walletId().toString());
+		details.put("reason", "PROJECTION_VERSION_LAG");
+		details.put("projectedVersion", projected.version());
+		details.put("eventVersion", summary.maxVersion());
+		details.put("lastEventOccurredAt", summary.maxOccurredAt().toString());
+		return details;
+	}
+
+	private static Map<String, Object> missingInEventStoreDetails(WalletBalanceRow projected) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("walletId", projected.walletId().toString());
+		details.put("reason", "MISSING_IN_EVENT_STORE");
+		details.put("projectedVersion", projected.version());
+		details.put("projectedBalance", projected.balance());
+		return details;
+	}
+
+	private static Map<String, Object> projectionDriftDetails(WalletBalanceRow projected, Wallet replayed) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("walletId", projected.walletId().toString());
+		details.put("reason", "PROJECTION_DRIFT");
+		details.put("projectedVersion", projected.version());
+		details.put("replayedVersion", replayed.committedVersion());
+		details.put("projectedBalance", projected.balance());
+		details.put("replayedBalance", replayed.balance().amount());
+		details.put("projectedStatus", projected.status());
+		details.put("replayedStatus", replayed.status().name());
+		details.put("projectedOwnerId", projected.ownerId().toString());
+		details.put("replayedOwnerId", replayed.ownerId().toString());
+		details.put("projectedCurrency", projected.currency());
+		details.put("replayedCurrency", replayed.currency().name());
+		return details;
 	}
 
 	private int reconcileClearingTransactions(Instant checkedAt) {

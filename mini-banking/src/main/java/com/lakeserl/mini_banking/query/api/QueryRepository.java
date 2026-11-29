@@ -1,14 +1,20 @@
 package com.lakeserl.mini_banking.query.api;
 
 import java.math.BigInteger;
+import java.sql.Array;
 import java.sql.Date;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -26,6 +32,9 @@ public class QueryRepository {
 
 	public record WalletBalanceRow(UUID walletId, UUID ownerId, String currency, long balance, String status,
 			long version, Instant updatedAt) {
+	}
+
+	public record WalletEventSummary(UUID walletId, long maxVersion, Instant maxOccurredAt) {
 	}
 
 	public record TransactionHistoryRow(long id, UUID transactionId, UUID walletId, String txType, String direction,
@@ -70,6 +79,42 @@ public class QueryRepository {
 			WHERE wallet_id > ?
 			ORDER BY wallet_id ASC
 			LIMIT ?
+			""";
+
+	private static final String SELECT_BALANCES_BY_IDS_SQL = """
+			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			FROM wallet_balances
+			WHERE wallet_id = ANY(?)
+			""";
+
+	private static final String SELECT_WALLET_EVENT_SUMMARIES_FIRST_BATCH_SQL = """
+			SELECT DISTINCT ON (aggregate_id)
+			       aggregate_id AS wallet_id,
+			       version AS max_version,
+			       occurred_at AS max_occurred_at
+			FROM events
+			WHERE aggregate_type = 'Wallet'
+			ORDER BY aggregate_id ASC, version DESC
+			LIMIT ?
+			""";
+
+	private static final String SELECT_WALLET_EVENT_SUMMARIES_AFTER_BATCH_SQL = """
+			SELECT DISTINCT ON (aggregate_id)
+			       aggregate_id AS wallet_id,
+			       version AS max_version,
+			       occurred_at AS max_occurred_at
+			FROM events
+			WHERE aggregate_type = 'Wallet'
+			  AND aggregate_id > ?
+			ORDER BY aggregate_id ASC, version DESC
+			LIMIT ?
+			""";
+
+	private static final String SELECT_EXISTING_WALLET_IDS_IN_EVENTS_SQL = """
+			SELECT DISTINCT aggregate_id
+			FROM events
+			WHERE aggregate_type = 'Wallet'
+			  AND aggregate_id = ANY(?)
 			""";
 
 	private static final String SELECT_TX_FIRST_PAGE_SQL = """
@@ -153,6 +198,11 @@ public class QueryRepository {
 			rs.getLong("aggregate_version"),
 			rs.getObject("updated_at", OffsetDateTime.class).toInstant());
 
+	private static final RowMapper<WalletEventSummary> WALLET_EVENT_SUMMARY_MAPPER = (rs, i) -> new WalletEventSummary(
+			rs.getObject("wallet_id", UUID.class),
+			rs.getLong("max_version"),
+			rs.getObject("max_occurred_at", OffsetDateTime.class).toInstant());
+
 	private static final RowMapper<TransactionHistoryRow> TX_MAPPER = (rs, i) -> new TransactionHistoryRow(
 			rs.getLong("id"),
 			rs.getObject("transaction_id", UUID.class),
@@ -207,6 +257,51 @@ public class QueryRepository {
 			return jdbc.query(SELECT_BALANCES_FIRST_BATCH_SQL, BALANCE_MAPPER, limit);
 		}
 		return jdbc.query(SELECT_BALANCES_AFTER_BATCH_SQL, BALANCE_MAPPER, afterWalletId, limit);
+	}
+
+	public Map<UUID, WalletBalanceRow> findBalancesByIds(Collection<UUID> walletIds) {
+		Objects.requireNonNull(walletIds, "walletIds");
+		if (walletIds.isEmpty()) {
+			return Map.of();
+		}
+		UUID[] idArray = walletIds.toArray(UUID[]::new);
+		List<WalletBalanceRow> rows = jdbc.query(conn -> {
+			var ps = conn.prepareStatement(SELECT_BALANCES_BY_IDS_SQL);
+			Array sqlArray = conn.createArrayOf("uuid", idArray);
+			ps.setArray(1, sqlArray);
+			return ps;
+		}, BALANCE_MAPPER);
+		Map<UUID, WalletBalanceRow> result = new LinkedHashMap<>();
+		for (WalletBalanceRow row : rows) {
+			result.put(row.walletId(), row);
+		}
+		return result;
+	}
+
+	public List<WalletEventSummary> findWalletEventSummariesBatch(UUID afterWalletId, int limit) {
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
+		if (afterWalletId == null) {
+			return jdbc.query(SELECT_WALLET_EVENT_SUMMARIES_FIRST_BATCH_SQL, WALLET_EVENT_SUMMARY_MAPPER, limit);
+		}
+		return jdbc.query(SELECT_WALLET_EVENT_SUMMARIES_AFTER_BATCH_SQL, WALLET_EVENT_SUMMARY_MAPPER,
+				afterWalletId, limit);
+	}
+
+	public Set<UUID> findExistingWalletIdsInEvents(Collection<UUID> walletIds) {
+		Objects.requireNonNull(walletIds, "walletIds");
+		if (walletIds.isEmpty()) {
+			return Set.of();
+		}
+		UUID[] idArray = walletIds.toArray(UUID[]::new);
+		List<UUID> rows = jdbc.query(conn -> {
+			var ps = conn.prepareStatement(SELECT_EXISTING_WALLET_IDS_IN_EVENTS_SQL);
+			Array sqlArray = conn.createArrayOf("uuid", idArray);
+			ps.setArray(1, sqlArray);
+			return ps;
+		}, (rs, i) -> rs.getObject("aggregate_id", UUID.class));
+		return new LinkedHashSet<>(rows);
 	}
 
 	public List<TransactionHistoryRow> findTransactions(UUID walletId, Cursor cursor, int fetchSize) {

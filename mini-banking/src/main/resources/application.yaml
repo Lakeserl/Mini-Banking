@@ -76,6 +76,9 @@ reconciliation:
     wallet-batch-size: 500
     clearing-grace-seconds: 300
     post-rebuild-grace-seconds: 300
+    projection-lag-grace-seconds: 300
+    max-wallets-per-run: 5000
+    max-duration-ms: 60000
   bank:
     enabled: true
     cron: "0 15 0 * * *"
