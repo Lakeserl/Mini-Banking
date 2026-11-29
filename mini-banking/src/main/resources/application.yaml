@@ -74,6 +74,8 @@ reconciliation:
     enabled: true
     interval-ms: 3600000
     wallet-batch-size: 500
+    clearing-grace-seconds: 300
+    post-rebuild-grace-seconds: 300
   bank:
     enabled: true
     cron: "0 15 0 * * *"

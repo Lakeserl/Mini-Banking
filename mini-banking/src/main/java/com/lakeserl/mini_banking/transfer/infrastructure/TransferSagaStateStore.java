@@ -6,7 +6,11 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -39,6 +43,9 @@ public class TransferSagaStateStore {
 	public static final String UQ_ACTIVE_REFUND = "uq_transfer_active_refund";
 
 	public record StuckSaga(UUID transferId, TransferStatus status, int retryCount) {
+	}
+
+	public record InFlightClearingSaga(UUID transferId, long amount, TransferStatus status, Instant updatedAt) {
 	}
 
 	public record TransferSagaSummary(UUID transferId, UUID sourceWalletId, UUID destinationWalletId, long amount,
@@ -104,6 +111,14 @@ public class TransferSagaStateStore {
 			SELECT COALESCE(SUM(amount), 0)
 			FROM transfer_saga_state
 			WHERE status IN ('DEBITED', 'REVERSING')
+			""";
+
+	private static final String FIND_STALE_IN_FLIGHT_CLEARING = """
+			SELECT transfer_id, amount, status, updated_at
+			FROM transfer_saga_state
+			WHERE status IN ('DEBITED', 'REVERSING')
+			  AND updated_at <= ?
+			ORDER BY updated_at ASC, transfer_id ASC
 			""";
 
 	private static final String FIND_BY_ID = """
@@ -247,6 +262,40 @@ public class TransferSagaStateStore {
 	public long sumInFlightClearingAmount() {
 		Long sum = jdbc.queryForObject(SUM_IN_FLIGHT_CLEARING, Long.class);
 		return sum != null ? sum : 0L;
+	}
+
+	public List<InFlightClearingSaga> findStaleInFlightClearingSagas(Instant cutoff) {
+		Objects.requireNonNull(cutoff, "cutoff must not be null");
+		return jdbc.query(FIND_STALE_IN_FLIGHT_CLEARING,
+				(rs, i) -> new InFlightClearingSaga(
+						rs.getObject("transfer_id", UUID.class),
+						rs.getLong("amount"),
+						TransferStatus.valueOf(rs.getString("status")),
+						rs.getObject("updated_at", OffsetDateTime.class).toInstant()),
+				OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC));
+	}
+
+	public Map<UUID, TransferSagaSummary> findByIds(Collection<UUID> transferIds) {
+		Objects.requireNonNull(transferIds, "transferIds must not be null");
+		if (transferIds.isEmpty()) {
+			return Map.of();
+		}
+		List<UUID> distinct = transferIds.stream().filter(Objects::nonNull).distinct().toList();
+		if (distinct.isEmpty()) {
+			return Map.of();
+		}
+		String placeholders = String.join(", ", Collections.nCopies(distinct.size(), "?"));
+		String sql = """
+				SELECT transfer_id, source_wallet_id, dest_wallet_id, amount, currency,
+				       transfer_type, original_transfer_id, status, retry_count, failure_reason,
+				       created_at, updated_at
+				FROM transfer_saga_state
+				WHERE transfer_id IN (""" + placeholders + ")";
+		Map<UUID, TransferSagaSummary> result = new LinkedHashMap<>();
+		for (TransferSagaSummary summary : jdbc.query(sql, SUMMARY_ROW_MAPPER, distinct.toArray())) {
+			result.put(summary.transferId(), summary);
+		}
+		return result;
 	}
 
 	private static RuntimeException handleDuplicateKeyException(DuplicateKeyException e, UUID originalTransferId) {

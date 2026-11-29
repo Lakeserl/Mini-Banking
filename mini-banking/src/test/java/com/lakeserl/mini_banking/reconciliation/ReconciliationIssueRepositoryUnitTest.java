@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -138,5 +139,15 @@ class ReconciliationIssueRepositoryUnitTest {
 		assertThat(capturedQuerySql.get(0)).contains("SELECT id,").doesNotContain("SELECTid");
 		assertThat(capturedQuerySql.get(1)).contains("SELECT id,").doesNotContain("SELECTid");
 		assertThat(capturedQuerySql.get(2)).contains("RETURNING id,").doesNotContain("RETURNINGid");
+	}
+
+	@Test
+	void findOpenDedupeKeysByTypeQueriesOnlyOpenRowsOfRequestedType() {
+		when(jdbc.queryForList(anyString(), eq(String.class), eq(ReconciliationIssueType.CLEARING_NON_ZERO.name())))
+				.thenReturn(List.of("CLEARING_NON_ZERO:TX:11111111-1111-1111-1111-111111111111"));
+
+		List<String> keys = repository.findOpenDedupeKeysByType(ReconciliationIssueType.CLEARING_NON_ZERO);
+
+		assertThat(keys).containsExactly("CLEARING_NON_ZERO:TX:11111111-1111-1111-1111-111111111111");
 	}
 }

@@ -6,7 +6,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -75,6 +77,7 @@ public class ProjectionRebuildService {
 	private final Clock clock;
 	private final int batchSize;
 	private final AtomicBoolean running = new AtomicBoolean(false);
+	private final AtomicReference<Instant> lastCompletedAt = new AtomicReference<>();
 
 	public ProjectionRebuildService(
 			EventStore eventStore,
@@ -106,6 +109,14 @@ public class ProjectionRebuildService {
 			throw new IllegalArgumentException("query.rebuild.batch-size must be positive");
 		}
 		this.batchSize = batchSize;
+	}
+
+	public boolean isRunning() {
+		return running.get();
+	}
+
+	public Optional<Instant> lastCompletedAt() {
+		return Optional.ofNullable(lastCompletedAt.get());
 	}
 
 	public RebuildResult rebuildAll() {
@@ -155,6 +166,7 @@ public class ProjectionRebuildService {
 			return new RebuildResult(replayed, durationMs, completedAt);
 		} finally {
 			startListeners(stoppedContainers);
+			lastCompletedAt.set(clock.instant());
 			running.set(false);
 		}
 	}

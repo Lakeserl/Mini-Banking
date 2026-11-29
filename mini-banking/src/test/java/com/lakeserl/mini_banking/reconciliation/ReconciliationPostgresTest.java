@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.TestPropertySource;
 
 import com.lakeserl.mini_banking.PostgresDataTest;
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
@@ -31,6 +32,7 @@ import com.lakeserl.mini_banking.withdrawal.domain.WithdrawalStatus;
 import com.lakeserl.mini_banking.withdrawal.infrastructure.WithdrawalRepository;
 
 @PostgresDataTest
+@TestPropertySource(properties = "reconciliation.internal.post-rebuild-grace-seconds=0")
 class ReconciliationPostgresTest {
 
 	@Autowired
@@ -185,6 +187,62 @@ class ReconciliationPostgresTest {
 		assertThat(afterSettle).allSatisfy(issue ->
 				assertThat(issue.status()).isEqualTo(ReconciliationIssueStatus.RESOLVED));
 		assertThat(afterSettle.getLast().resolvedBy()).isEqualTo(BankReconciliationService.AUTO_RESOLVED_BY);
+	}
+
+	@Test
+	void autoResolvedClearingIssueReopensOnFlapWithIdenticalDetailsWhileHumanResolvedStaysSuppressed() {
+		UUID flappingTx = UUID.randomUUID();
+		String dedupeKey = "CLEARING_NON_ZERO:TX:" + flappingTx;
+		OffsetDateTime staleTs = OffsetDateTime.ofInstant(Instant.now().minusSeconds(600), ZoneOffset.UTC);
+
+		// 1. Insert stale unmatched TRANSFER_CLEARING credit (50,000) -> opens issue #1
+		UUID ev1 = UUID.randomUUID();
+		jdbc.update("""
+				INSERT INTO ledger_entries (event_id, transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at)
+				VALUES (?, ?, 'TRANSFER_CLEARING', 'CLEARING', 'CREDIT', 50000, 'VND', ?),
+				       (?, ?, ?, 'USER_WALLET', 'DEBIT', 50000, 'VND', ?)
+				""", ev1, flappingTx, staleTs, ev1, flappingTx, UUID.randomUUID().toString(), staleTs);
+
+		internalReconciliation.run();
+		List<ReconciliationIssue> firstOpen = findIssuesByDedupeKey(dedupeKey);
+		assertThat(firstOpen).hasSize(1);
+		assertThat(firstOpen.getFirst().status()).isEqualTo(ReconciliationIssueStatus.OPEN);
+
+		// 2. Balance the clearing entry -> next run auto-resolves as SYSTEM_RECONCILIATION
+		UUID ev2 = UUID.randomUUID();
+		jdbc.update("""
+				INSERT INTO ledger_entries (event_id, transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at)
+				VALUES (?, ?, 'TRANSFER_CLEARING', 'CLEARING', 'DEBIT', 50000, 'VND', ?),
+				       (?, ?, ?, 'USER_WALLET', 'CREDIT', 50000, 'VND', ?)
+				""", ev2, flappingTx, staleTs, ev2, flappingTx, UUID.randomUUID().toString(), staleTs);
+
+		internalReconciliation.run();
+		List<ReconciliationIssue> afterAutoResolve = findIssuesByDedupeKey(dedupeKey);
+		assertThat(afterAutoResolve).hasSize(1);
+		assertThat(afterAutoResolve.getFirst().status()).isEqualTo(ReconciliationIssueStatus.RESOLVED);
+		assertThat(afterAutoResolve.getFirst().resolvedBy()).isEqualTo(BankReconciliationService.AUTO_RESOLVED_BY);
+
+		// 3. Flap: imbalance recurs with IDENTICAL details (net = 50,000, expected = 0) -> MUST reopen!
+		UUID ev3 = UUID.randomUUID();
+		jdbc.update("""
+				INSERT INTO ledger_entries (event_id, transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at)
+				VALUES (?, ?, 'TRANSFER_CLEARING', 'CLEARING', 'CREDIT', 50000, 'VND', ?),
+				       (?, ?, ?, 'USER_WALLET', 'DEBIT', 50000, 'VND', ?)
+				""", ev3, flappingTx, staleTs, ev3, flappingTx, UUID.randomUUID().toString(), staleTs);
+
+		internalReconciliation.run();
+		List<ReconciliationIssue> afterFlap = findIssuesByDedupeKey(dedupeKey);
+		assertThat(afterFlap).hasSize(2);
+		assertThat(afterFlap.getLast().status()).isEqualTo(ReconciliationIssueStatus.OPEN);
+
+		// 4. Human resolves issue #2 -> next run with identical details stays suppressed!
+		issueRepository.resolve(afterFlap.getLast().id(), "ops-human", "Tracked manually", Instant.now());
+		internalReconciliation.run();
+		assertThat(findIssuesByDedupeKey(dedupeKey)).hasSize(2);
+		assertThat(findIssuesByDedupeKey(dedupeKey).getLast().status()).isEqualTo(ReconciliationIssueStatus.RESOLVED);
+
+		// Cleanup synthetic entries so shared container remains balanced
+		jdbc.update("DELETE FROM ledger_entries WHERE transaction_id = ?", flappingTx);
 	}
 
 	private void backdateTransactionHistory(UUID transactionId, Instant ts) {

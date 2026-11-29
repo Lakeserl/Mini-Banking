@@ -48,16 +48,25 @@ public class ReconciliationIssueRepository {
 			SELECT ?, ?, ?::jsonb, 'OPEN', ?
 			WHERE NOT EXISTS (
 				SELECT 1 FROM (
-					SELECT status, details
+					SELECT status, details, resolved_by
 					FROM reconciliation_issues
 					WHERE dedupe_key = ?
 					ORDER BY id DESC
 					LIMIT 1
 				) latest
 				WHERE latest.status = 'OPEN'
-				   OR (latest.status = 'RESOLVED' AND latest.details = ?::jsonb)
+				   OR (latest.status = 'RESOLVED'
+				       AND latest.resolved_by IS DISTINCT FROM 'SYSTEM_RECONCILIATION'
+				       AND latest.details = ?::jsonb)
 			)
 			ON CONFLICT (dedupe_key) WHERE status = 'OPEN' DO NOTHING
+			""";
+
+	private static final String SELECT_OPEN_DEDUPE_KEYS_BY_TYPE_SQL = """
+			SELECT dedupe_key
+			FROM reconciliation_issues
+			WHERE issue_type = ? AND status = 'OPEN'
+			ORDER BY id ASC
 			""";
 
 	private static final String RESOLVE_OPEN_BY_DEDUPE_KEY_SQL = """
@@ -158,6 +167,11 @@ public class ReconciliationIssueRepository {
 		int updated = jdbc.update(RESOLVE_OPEN_BY_DEDUPE_KEY_SQL,
 				OffsetDateTime.ofInstant(resolvedAt, ZoneOffset.UTC), resolvedBy, resolutionNotes, dedupeKey);
 		return updated > 0;
+	}
+
+	public List<String> findOpenDedupeKeysByType(ReconciliationIssueType issueType) {
+		Objects.requireNonNull(issueType, "issueType");
+		return jdbc.queryForList(SELECT_OPEN_DEDUPE_KEYS_BY_TYPE_SQL, String.class, issueType.name());
 	}
 
 	public List<ReconciliationIssue> findByStatus(ReconciliationIssueStatus status, Cursor cursor, int fetchSize) {
