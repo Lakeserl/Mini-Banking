@@ -105,6 +105,16 @@ class AdminReconciliationControllerWebTest {
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.issuesOpened").value(2));
 
+		when(bankService.reconcileDate(LocalDate.of(2026, 11, 20), true))
+				.thenReturn(new ReconciliationRunResult("BANK", 4, NOW));
+		mockMvc.perform(post("/api/admin/reconciliation/bank/run")
+						.param("date", "2026-11-20")
+						.param("includeSweeps", "true")
+						.with(jwt().jwt(j -> j.subject(adminId))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.issuesOpened").value(4));
+
 		ReconciliationIssue openIssue = new ReconciliationIssue(5L, ReconciliationIssueType.BANK_MISMATCH,
 				"BANK_MISMATCH:1", "{\"kind\":\"EXTRA\"}", ReconciliationIssueStatus.OPEN, NOW, null, null, null);
 		when(issueRepository.findByStatus(eq(ReconciliationIssueStatus.OPEN), isNull(), eq(21)))

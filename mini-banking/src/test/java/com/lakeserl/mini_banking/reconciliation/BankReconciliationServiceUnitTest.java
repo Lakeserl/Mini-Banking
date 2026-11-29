@@ -22,7 +22,10 @@ import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
 import com.lakeserl.mini_banking.deposit.domain.DepositStatus;
@@ -36,6 +39,7 @@ import com.lakeserl.mini_banking.shared.domain.Money;
 import com.lakeserl.mini_banking.withdrawal.command.WithdrawalCommandHandler;
 import com.lakeserl.mini_banking.withdrawal.command.WithdrawalCommandHandler.ReconcileOutcome;
 
+@ExtendWith(OutputCaptureExtension.class)
 class BankReconciliationServiceUnitTest {
 
 	private static final Instant NOW = Instant.parse("2026-11-21T10:00:00Z");
@@ -58,6 +62,8 @@ class BankReconciliationServiceUnitTest {
 		when(queryRepository.findStalePendingDeposits(any())).thenReturn(List.of());
 		when(queryRepository.findStalePendingWithdrawals(any())).thenReturn(List.of());
 		when(queryRepository.findFailedWithdrawalsBetween(any(), any())).thenReturn(List.of());
+		when(queryRepository.findConfirmedBankTxByReference(anyString())).thenReturn(List.of());
+		when(mockBankGateway.findTransaction(anyString())).thenReturn(Optional.empty());
 		when(mockBankGateway.findPayout(any())).thenReturn(Optional.empty());
 		service = new BankReconciliationService(mockBankGateway, queryRepository, depositCommandHandler,
 				withdrawalCommandHandler, issueRepository, Clock.fixed(NOW, ZoneOffset.UTC), false,
@@ -74,6 +80,9 @@ class BankReconciliationServiceUnitTest {
 				.isInstanceOf(IllegalArgumentException.class);
 		assertThatThrownBy(() -> new BankReconciliationService(mockBankGateway, queryRepository, depositCommandHandler,
 				withdrawalCommandHandler, issueRepository, Clock.fixed(NOW, ZoneOffset.UTC), false, 300L, -1L, 7))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> new BankReconciliationService(mockBankGateway, queryRepository, depositCommandHandler,
+				withdrawalCommandHandler, issueRepository, Clock.fixed(NOW, ZoneOffset.UTC), false, 300L, 86_400L, 7, -1))
 				.isInstanceOf(IllegalArgumentException.class);
 	}
 
@@ -161,7 +170,7 @@ class BankReconciliationServiceUnitTest {
 				.thenReturn(DepositStatus.CONFIRMED);
 		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
 
-		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE, true);
 
 		assertThat(result.issuesOpened()).isEqualTo(1);
 		verify(depositCommandHandler).deposit(resolvedDep, walletId, Money.vnd(200_000), "PEND-OK");
@@ -250,7 +259,7 @@ class BankReconciliationServiceUnitTest {
 		when(withdrawalCommandHandler.ensureCompensatedIfFailed(failedOkWdr)).thenReturn(true);
 		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
 
-		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE, true);
 
 		assertThat(result.issuesOpened()).isEqualTo(2);
 		verify(issueRepository, never()).openIfAbsent(any(), eq("BANK_MISMATCH:PENDING_WITHDRAWAL:" + youngWdr),
@@ -340,7 +349,7 @@ class BankReconciliationServiceUnitTest {
 				.thenReturn(DepositStatus.CONFIRMED);
 		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
 
-		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE, true);
 
 		assertThat(result.issuesOpened()).isEqualTo(1);
 		verify(depositCommandHandler).deposit(okDep, walletId, Money.vnd(200_000), "PEND-NEXT");
@@ -370,7 +379,7 @@ class BankReconciliationServiceUnitTest {
 				.thenReturn(false);
 		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
 
-		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE, true);
 
 		assertThat(result.issuesOpened()).isEqualTo(1);
 		verify(depositCommandHandler).settleIfAlreadyVerified(verifiedDep, walletId, Money.vnd(400_000), "VERIFIED-EMPTY");
@@ -520,6 +529,97 @@ class BankReconciliationServiceUnitTest {
 				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + badAmountDep), anyString(), eq(NOW));
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
 				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + badCurrencyDep), anyString(), eq(NOW));
+	}
+
+	@Test
+	void crossDayFallbackMatchesWithinWindowAndLogsOffsetButOpensIssueWhenExceedingWindowOrInvariantMismatch(
+			CapturedOutput output) {
+		UUID walletId = UUID.randomUUID();
+		UUID xdayBankTxId = UUID.randomUUID();
+		UUID xdayBankFarTxId = UUID.randomUUID();
+		UUID xdaySysTxId = UUID.randomUUID();
+		UUID xdaySysFarTxId = UUID.randomUUID();
+		UUID xdaySysBadAmtTxId = UUID.randomUUID();
+
+		// 2026-11-21 23:58 ICT = 2026-11-21T16:58:00Z
+		Instant lateReportDay = Instant.parse("2026-11-21T16:58:00Z");
+		// 2026-11-22 00:35 ICT = 2026-11-21T17:35:00Z (dayOffset = 1 <= 3)
+		Instant earlyNextDay = Instant.parse("2026-11-21T17:35:00Z");
+		// 2026-11-26 10:00 ICT (dayOffset = 5 > 3)
+		Instant fiveDaysLater = Instant.parse("2026-11-26T03:00:00Z");
+		// 2026-11-20 23:58 ICT = 2026-11-20T16:58:00Z (dayOffset = 1 <= 3)
+		Instant latePrevDay = Instant.parse("2026-11-20T16:58:00Z");
+		// 2026-11-15 10:00 ICT (dayOffset = 6 > 3)
+		Instant sixDaysEarlier = Instant.parse("2026-11-15T03:00:00Z");
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE, BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of(
+						new BankStatementEntry("XDAY-BANK-OK", "PAYOUT", xdayBankTxId, Money.vnd(100_000), "SUCCESS", lateReportDay),
+						new BankStatementEntry("XDAY-BANK-FAR", "PAYOUT", xdayBankFarTxId, Money.vnd(200_000), "SUCCESS", lateReportDay)));
+		when(queryRepository.findSettledBankTransactions(any(), any()))
+				.thenReturn(List.of(
+						txRow(xdaySysTxId, walletId, "WITHDRAWAL", 300_000L, "CONFIRMED", "XDAY-SYS-OK", earlyNextDay),
+						txRow(xdaySysFarTxId, walletId, "WITHDRAWAL", 400_000L, "CONFIRMED", "XDAY-SYS-FAR", earlyNextDay),
+						txRow(xdaySysBadAmtTxId, walletId, "WITHDRAWAL", 500_000L, "CONFIRMED", "XDAY-SYS-BADAMT", earlyNextDay)));
+
+		when(queryRepository.findConfirmedBankTxByReference("XDAY-BANK-OK"))
+				.thenReturn(List.of(txRow(xdayBankTxId, walletId, "WITHDRAWAL", 100_000L, "CONFIRMED", "XDAY-BANK-OK", earlyNextDay)));
+		when(queryRepository.findConfirmedBankTxByReference("XDAY-BANK-FAR"))
+				.thenReturn(List.of(txRow(xdayBankFarTxId, walletId, "WITHDRAWAL", 200_000L, "CONFIRMED", "XDAY-BANK-FAR", fiveDaysLater)));
+
+		when(mockBankGateway.findTransaction("XDAY-SYS-OK")).thenReturn(Optional.of(
+				new BankTransaction("XDAY-SYS-OK", "PAYOUT", xdaySysTxId, Money.vnd(300_000), "SUCCESS", null, latePrevDay)));
+		when(mockBankGateway.findTransaction("XDAY-SYS-FAR")).thenReturn(Optional.of(
+				new BankTransaction("XDAY-SYS-FAR", "PAYOUT", xdaySysFarTxId, Money.vnd(400_000), "SUCCESS", null, sixDaysEarlier)));
+		when(mockBankGateway.findTransaction("XDAY-SYS-BADAMT")).thenReturn(Optional.of(
+				new BankTransaction("XDAY-SYS-BADAMT", "PAYOUT", xdaySysBadAmtTxId, Money.vnd(999_000), "SUCCESS", null, latePrevDay)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+
+		assertThat(result.issuesOpened()).isEqualTo(3);
+		verify(issueRepository, never()).openIfAbsent(any(), eq("BANK_MISMATCH:EXTRA_IN_BANK:2026-11-21:XDAY-BANK-OK"),
+				anyString(), any());
+		verify(issueRepository, never()).openIfAbsent(any(), eq("BANK_MISMATCH:MISSING_IN_BANK:2026-11-21:XDAY-SYS-OK"),
+				anyString(), any());
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:EXTRA_IN_BANK:2026-11-21:XDAY-BANK-FAR"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MISSING_IN_BANK:2026-11-21:XDAY-SYS-FAR"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MISSING_IN_BANK:2026-11-21:XDAY-SYS-BADAMT"), anyString(), eq(NOW));
+		assertThat(output.getOut()).contains("Bank reconciliation cross-day match: bankReference=XDAY-BANK-OK dayOffset=1");
+		assertThat(output.getOut()).contains("Bank reconciliation cross-day match: bankReference=XDAY-SYS-OK dayOffset=1");
+	}
+
+	@Test
+	void reconcileDateIsStatementOnlyAndDoesNotRunPendingOrFailedSweeps() {
+		when(mockBankGateway.getDailyStatement(REPORT_DATE, BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+
+		assertThat(result.issuesOpened()).isZero();
+		verify(queryRepository, never()).findStalePendingDeposits(any());
+		verify(queryRepository, never()).findStalePendingWithdrawals(any());
+		verify(queryRepository, never()).findFailedWithdrawalsBetween(any(), any());
+	}
+
+	@Test
+	void runDailyReconciliationReconcilesYesterdayStatementAndExecutesSweeps() {
+		LocalDate yesterday = REPORT_DATE.minusDays(1);
+		when(mockBankGateway.getDailyStatement(yesterday, BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+
+		ReconciliationRunResult result = service.runDailyReconciliation();
+
+		assertThat(result.issuesOpened()).isZero();
+		verify(mockBankGateway).getDailyStatement(yesterday, BankReconciliationService.BANK_ZONE);
+		verify(queryRepository).findStalePendingDeposits(NOW.minusSeconds(300));
+		verify(queryRepository).findStalePendingWithdrawals(NOW.minusSeconds(300));
+		verify(queryRepository).findFailedWithdrawalsBetween(any(), eq(NOW));
 	}
 
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,

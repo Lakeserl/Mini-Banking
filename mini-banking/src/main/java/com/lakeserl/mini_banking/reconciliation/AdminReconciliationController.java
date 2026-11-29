@@ -72,14 +72,18 @@ public class AdminReconciliationController {
 	@PostMapping("/bank/run")
 	public ReconciliationRunResult runBank(
 			@RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date,
+			@RequestParam(defaultValue = "false") boolean includeSweeps,
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
 		String actor = requireAdminActor(jwt, authentication);
 		LocalDate targetDate = (date != null)
 				? date
 				: clock.instant().atZone(BankReconciliationService.BANK_ZONE).toLocalDate();
-		log.info("Admin audit: actor={} triggered bank reconciliation for date={}", actor, targetDate);
-		return bankService.reconcileDate(targetDate);
+		log.info("Admin audit: actor={} triggered bank reconciliation for date={} includeSweeps={}",
+				actor, targetDate, includeSweeps);
+		return includeSweeps
+				? bankService.reconcileDate(targetDate, true)
+				: bankService.reconcileDate(targetDate);
 	}
 
 	@GetMapping("/issues")

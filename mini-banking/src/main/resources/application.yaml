@@ -81,11 +81,12 @@ reconciliation:
     max-duration-ms: 60000
   bank:
     enabled: true
-    cron: "0 15 0 * * *"
+    cron: "0 16 0 * * *"
     pending-cron: "0 */5 * * * *"
     pending-deposit-threshold-seconds: 300
     pending-escalation-threshold-seconds: 86400
     failed-withdrawal-lookback-days: 7
+    cross-day-match-window-days: 3
 
 management:
   endpoint:

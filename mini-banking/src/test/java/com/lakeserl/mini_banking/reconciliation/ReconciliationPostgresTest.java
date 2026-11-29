@@ -160,15 +160,19 @@ class ReconciliationPostgresTest {
 		assertThat(findIssuesByDedupeKey(dedupeKey)).isEmpty();
 
 		// Daily run while younger than 24h escalation threshold also creates 0 issues
-		bankReconciliation.reconcileDate(todayVn);
+		bankReconciliation.reconcileDate(todayVn, true);
 		assertThat(findIssuesByDedupeKey(dedupeKey)).isEmpty();
 
 		// Age transaction past 24h escalation threshold (25h)
 		backdateTransactionHistory(withdrawalId, Instant.now().minus(Duration.ofHours(25)));
 
-		// Invariant 2: daily run creates exactly 1 issue; running twice consecutively stays 1
+		// Statement-only reconcileDate(date) does NOT run 24h pending sweeps
 		bankReconciliation.reconcileDate(todayVn);
-		bankReconciliation.reconcileDate(todayVn);
+		assertThat(findIssuesByDedupeKey(dedupeKey)).isEmpty();
+
+		// Invariant 2: daily run (with sweeps) creates exactly 1 issue; running twice consecutively stays 1
+		bankReconciliation.reconcileDate(todayVn, true);
+		bankReconciliation.reconcileDate(todayVn, true);
 		List<ReconciliationIssue> afterDaily = findIssuesByDedupeKey(dedupeKey);
 		assertThat(afterDaily).hasSize(1);
 		assertThat(afterDaily.getFirst().status()).isEqualTo(ReconciliationIssueStatus.OPEN);
@@ -176,7 +180,7 @@ class ReconciliationPostgresTest {
 		// Invariant 3a: Ops resolves -> re-running BOTH 5m and daily crons creates 0 new issues
 		issueRepository.resolve(afterDaily.getFirst().id(), "ops-1", "Waiting on bank batch", Instant.now());
 		bankReconciliation.reconcileStalePendingTransactions();
-		bankReconciliation.reconcileDate(todayVn);
+		bankReconciliation.reconcileDate(todayVn, true);
 		assertThat(findIssuesByDedupeKey(dedupeKey)).hasSize(1);
 		assertThat(findIssuesByDedupeKey(dedupeKey).getFirst().status()).isEqualTo(ReconciliationIssueStatus.RESOLVED);
 
@@ -384,6 +388,42 @@ class ReconciliationPostgresTest {
 		assertThat(findIssuesByDedupeKey("BANK_MISMATCH:MALFORMED_STATEMENT:" + todayVn + ":" + badRef))
 				.singleElement()
 				.satisfies(issue -> assertThat(issue.detailsJson()).contains("MISSING_AMOUNT"));
+	}
+
+	@Test
+	void crossDayBankMatchWithinThreeDaysAvoidsFalseMismatchWhileOffsetOverWindowOpensExtraInBank() {
+		UUID walletId = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		UUID depWithinWindow = UUID.randomUUID();
+		UUID depBeyondWindow = UUID.randomUUID();
+		String refWithin = "XDAY-PG-OK-" + UUID.randomUUID();
+		String refBeyond = "XDAY-PG-FAR-" + UUID.randomUUID();
+
+		depositCommands.deposit(depWithinWindow, walletId, Money.vnd(120_000), refWithin);
+		depositCommands.deposit(depBeyondWindow, walletId, Money.vnd(130_000), refBeyond);
+		rebuildService.rebuildAll();
+
+		// Move system settled timestamps to D+1 (within 3-day window) and D+5 (outside 3-day window)
+		LocalDate statementDate = LocalDate.of(2026, 11, 10);
+		Instant bankTsOnDayD = statementDate.atTime(23, 58).atZone(BankReconciliationService.BANK_ZONE).toInstant();
+		Instant sysTsDayDPlus1 = statementDate.plusDays(1).atTime(0, 35)
+				.atZone(BankReconciliationService.BANK_ZONE).toInstant();
+		Instant sysTsDayDPlus5 = statementDate.plusDays(5).atTime(10, 0)
+				.atZone(BankReconciliationService.BANK_ZONE).toInstant();
+
+		backdateTransactionHistory(depWithinWindow, sysTsDayDPlus1);
+		backdateTransactionHistory(depBeyondWindow, sysTsDayDPlus5);
+		mockBank.reset();
+		mockBank.addStatementEntry(new BankStatementEntry(refWithin, "DEPOSIT", depWithinWindow,
+				Money.vnd(120_000), "SUCCESS", bankTsOnDayD));
+		mockBank.addStatementEntry(new BankStatementEntry(refBeyond, "DEPOSIT", depBeyondWindow,
+				Money.vnd(130_000), "SUCCESS", bankTsOnDayD));
+
+		bankReconciliation.reconcileDate(statementDate);
+
+		assertThat(findIssuesByDedupeKey("BANK_MISMATCH:EXTRA_IN_BANK:" + statementDate + ":" + refWithin)).isEmpty();
+		assertThat(findIssuesByDedupeKey("BANK_MISMATCH:EXTRA_IN_BANK:" + statementDate + ":" + refBeyond))
+				.singleElement()
+				.satisfies(issue -> assertThat(issue.status()).isEqualTo(ReconciliationIssueStatus.OPEN));
 	}
 
 	private void backdateTransactionHistory(UUID transactionId, Instant ts) {

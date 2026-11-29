@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -59,6 +60,7 @@ public class BankReconciliationService {
 	public static final long DEFAULT_PENDING_THRESHOLD_SECONDS = 300L;
 	public static final long DEFAULT_PENDING_ESCALATION_THRESHOLD_SECONDS = 86_400L;
 	public static final int DEFAULT_FAILED_WITHDRAWAL_LOOKBACK_DAYS = 7;
+	public static final int DEFAULT_CROSS_DAY_MATCH_WINDOW_DAYS = 3;
 
 	private final MockBankGateway mockBankGateway;
 	private final QueryRepository queryRepository;
@@ -70,6 +72,7 @@ public class BankReconciliationService {
 	private final long pendingDepositThresholdSeconds;
 	private final long pendingEscalationThresholdSeconds;
 	private final int failedWithdrawalLookbackDays;
+	private final int crossDayMatchWindowDays;
 	private final JsonMapper mapper = JsonMapper.builder().build();
 
 	@Autowired
@@ -86,7 +89,9 @@ public class BankReconciliationService {
 			@Value("${reconciliation.bank.pending-escalation-threshold-seconds:"
 					+ DEFAULT_PENDING_ESCALATION_THRESHOLD_SECONDS + "}") long pendingEscalationThresholdSeconds,
 			@Value("${reconciliation.bank.failed-withdrawal-lookback-days:"
-					+ DEFAULT_FAILED_WITHDRAWAL_LOOKBACK_DAYS + "}") int failedWithdrawalLookbackDays) {
+					+ DEFAULT_FAILED_WITHDRAWAL_LOOKBACK_DAYS + "}") int failedWithdrawalLookbackDays,
+			@Value("${reconciliation.bank.cross-day-match-window-days:"
+					+ DEFAULT_CROSS_DAY_MATCH_WINDOW_DAYS + "}") int crossDayMatchWindowDays) {
 		this.mockBankGateway = Objects.requireNonNull(mockBankGateway, "mockBankGateway");
 		this.queryRepository = Objects.requireNonNull(queryRepository, "queryRepository");
 		this.depositCommandHandler = Objects.requireNonNull(depositCommandHandler, "depositCommandHandler");
@@ -108,23 +113,49 @@ public class BankReconciliationService {
 					"reconciliation.bank.failed-withdrawal-lookback-days must be >= 1, got "
 							+ failedWithdrawalLookbackDays);
 		}
+		if (crossDayMatchWindowDays < 0) {
+			throw new IllegalArgumentException(
+					"reconciliation.bank.cross-day-match-window-days must be >= 0, got "
+							+ crossDayMatchWindowDays);
+		}
 		this.schedulerEnabled = schedulerEnabled;
 		this.pendingDepositThresholdSeconds = pendingDepositThresholdSeconds;
 		this.pendingEscalationThresholdSeconds = pendingEscalationThresholdSeconds;
 		this.failedWithdrawalLookbackDays = failedWithdrawalLookbackDays;
+		this.crossDayMatchWindowDays = crossDayMatchWindowDays;
 	}
 
-	@Scheduled(cron = "${reconciliation.bank.cron:0 15 0 * * *}", zone = "Asia/Ho_Chi_Minh")
+	public BankReconciliationService(
+			MockBankGateway mockBankGateway,
+			QueryRepository queryRepository,
+			DepositCommandHandler depositCommandHandler,
+			WithdrawalCommandHandler withdrawalCommandHandler,
+			ReconciliationIssueRepository issueRepository,
+			Clock clock,
+			boolean schedulerEnabled,
+			long pendingDepositThresholdSeconds,
+			long pendingEscalationThresholdSeconds,
+			int failedWithdrawalLookbackDays) {
+		this(mockBankGateway, queryRepository, depositCommandHandler, withdrawalCommandHandler, issueRepository, clock,
+				schedulerEnabled, pendingDepositThresholdSeconds, pendingEscalationThresholdSeconds,
+				failedWithdrawalLookbackDays, DEFAULT_CROSS_DAY_MATCH_WINDOW_DAYS);
+	}
+
+	@Scheduled(cron = "${reconciliation.bank.cron:0 16 0 * * *}", zone = "Asia/Ho_Chi_Minh")
 	void scheduledDailyRun() {
 		if (!schedulerEnabled) {
 			return;
 		}
 		try {
-			LocalDate yesterday = clock.instant().atZone(BANK_ZONE).toLocalDate().minusDays(1);
-			reconcileDate(yesterday);
+			runDailyReconciliation();
 		} catch (RuntimeException ex) {
 			log.error("Scheduled daily bank reconciliation failed", ex);
 		}
+	}
+
+	public ReconciliationRunResult runDailyReconciliation() {
+		LocalDate yesterday = clock.instant().atZone(BANK_ZONE).toLocalDate().minusDays(1);
+		return reconcileDate(yesterday, true);
 	}
 
 	@Scheduled(cron = "${reconciliation.bank.pending-cron:0 */5 * * * *}", zone = "Asia/Ho_Chi_Minh")
@@ -149,6 +180,10 @@ public class BankReconciliationService {
 	}
 
 	public ReconciliationRunResult reconcileDate(LocalDate date) {
+		return reconcileDate(date, false);
+	}
+
+	public ReconciliationRunResult reconcileDate(LocalDate date, boolean includeSweeps) {
 		Objects.requireNonNull(date, "date");
 		Instant checkedAt = clock.instant();
 		int opened = 0;
@@ -237,6 +272,9 @@ public class BankReconciliationService {
 			BankStatementEntry bank = e.getValue();
 			TransactionHistoryRow sys = systemByRef.get(ref);
 			if (sys == null) {
+				if (isCrossDayMatchedInSystem(date, ref, bank)) {
+					continue;
+				}
 				if (openIssue("BANK_MISMATCH:EXTRA_IN_BANK:" + date + ":" + ref,
 						Map.of("kind", "EXTRA_IN_BANK", "date", date.toString(), "bankReference", ref,
 								"bankAmount", bank.amount().amount(), "bankType", bank.type()),
@@ -258,6 +296,9 @@ public class BankReconciliationService {
 			String ref = e.getKey();
 			if (!bankByRef.containsKey(ref)) {
 				TransactionHistoryRow sys = e.getValue();
+				if (isCrossDayMatchedInBank(date, ref, sys)) {
+					continue;
+				}
 				if (openIssue("BANK_MISMATCH:MISSING_IN_BANK:" + date + ":" + ref,
 						Map.of("kind", "MISSING_IN_BANK", "date", date.toString(), "bankReference", ref,
 								"transactionId", sys.transactionId().toString(), "systemAmount", sys.amount()),
@@ -267,11 +308,14 @@ public class BankReconciliationService {
 			}
 		}
 
-		opened += reconcileStalePendingDeposits(checkedAt, true);
-		opened += reconcileStalePendingWithdrawals(checkedAt, true);
-		opened += reconcileUncompensatedFailedWithdrawals(dayStart, checkedAt);
+		if (includeSweeps) {
+			opened += reconcileStalePendingDeposits(checkedAt, true);
+			opened += reconcileStalePendingWithdrawals(checkedAt, true);
+			opened += reconcileUncompensatedFailedWithdrawals(dayStart, checkedAt);
+		}
 
-		log.info("Bank reconciliation completed: date={}, issuesOpened={}", date, opened);
+		log.info("Bank reconciliation completed: date={}, includeSweeps={}, issuesOpened={}",
+				date, includeSweeps, opened);
 		return new ReconciliationRunResult("BANK", opened, checkedAt);
 	}
 
@@ -558,6 +602,61 @@ public class BankReconciliationService {
 				: "");
 		details.put("bankTransactionId", tx.transactionId() != null ? tx.transactionId().toString() : "");
 		return details;
+	}
+
+	private boolean isCrossDayMatchedInSystem(LocalDate statementDate, String bankReference, BankStatementEntry bank) {
+		List<TransactionHistoryRow> matches = queryRepository.findConfirmedBankTxByReference(bankReference);
+		if (matches.size() != 1) {
+			return false;
+		}
+		TransactionHistoryRow sys = matches.getFirst();
+		if (sys.updatedAt() == null || !matchesStatementEntry(sys, bank)) {
+			return false;
+		}
+		LocalDate sysDate = sys.updatedAt().atZone(BANK_ZONE).toLocalDate();
+		long dayOffset = Math.abs(ChronoUnit.DAYS.between(statementDate, sysDate));
+		if (dayOffset <= crossDayMatchWindowDays) {
+			log.info("Bank reconciliation cross-day match: bankReference={} dayOffset={}", bankReference, dayOffset);
+			return true;
+		}
+		return false;
+	}
+
+	private boolean isCrossDayMatchedInBank(LocalDate systemDate, String bankReference, TransactionHistoryRow sys) {
+		Optional<BankTransaction> bankTxOpt = safeFindTransaction(bankReference);
+		if (bankTxOpt.isEmpty()) {
+			return false;
+		}
+		BankTransaction tx = bankTxOpt.get();
+		if (!"SUCCESS".equals(tx.status()) || tx.recordedAt() == null || !matchesBankTransaction(sys, tx)) {
+			return false;
+		}
+		LocalDate bankDate = tx.recordedAt().atZone(BANK_ZONE).toLocalDate();
+		long dayOffset = Math.abs(ChronoUnit.DAYS.between(systemDate, bankDate));
+		if (dayOffset <= crossDayMatchWindowDays) {
+			log.info("Bank reconciliation cross-day match: bankReference={} dayOffset={}", bankReference, dayOffset);
+			return true;
+		}
+		return false;
+	}
+
+	private static boolean matchesBankTransaction(TransactionHistoryRow sys, BankTransaction tx) {
+		String expectedBankType = "DEPOSIT".equals(sys.txType()) ? "DEPOSIT" : "PAYOUT";
+		return tx.amount() != null
+				&& tx.amount().currency() != null
+				&& sys.amount() == tx.amount().amount()
+				&& Objects.equals(sys.currency(), tx.amount().currency().name())
+				&& expectedBankType.equals(tx.type())
+				&& Objects.equals(sys.transactionId(), tx.transactionId());
+	}
+
+	private Optional<BankTransaction> safeFindTransaction(String bankReference) {
+		try {
+			return mockBankGateway.findTransaction(bankReference);
+		} catch (RuntimeException ex) {
+			log.warn("Could not read bank transaction details for reference {}", bankReference, ex);
+			return Optional.empty();
+		}
 	}
 
 	private Optional<BankTransaction> safeFindPayout(UUID withdrawalId) {

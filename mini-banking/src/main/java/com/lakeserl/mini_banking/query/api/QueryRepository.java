@@ -156,6 +156,17 @@ public class QueryRepository {
 			ORDER BY updated_at ASC, id ASC
 			""";
 
+	private static final String SELECT_CONFIRMED_BANK_TX_BY_REF_SQL = """
+			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
+			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
+			       failure_reason, occurred_at, updated_at
+			FROM transaction_history
+			WHERE tx_type IN ('DEPOSIT', 'WITHDRAWAL')
+			  AND status = 'CONFIRMED'
+			  AND bank_reference = ?
+			ORDER BY updated_at ASC, id ASC
+			""";
+
 	private static final String SELECT_STALE_PENDING_DEPOSITS_SQL = """
 			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
 			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
@@ -328,6 +339,11 @@ public class QueryRepository {
 		return jdbc.query(SELECT_SETTLED_BANK_TX_SQL, TX_MAPPER,
 				OffsetDateTime.ofInstant(fromInclusive, ZoneOffset.UTC),
 				OffsetDateTime.ofInstant(toExclusive, ZoneOffset.UTC));
+	}
+
+	public List<TransactionHistoryRow> findConfirmedBankTxByReference(String bankReference) {
+		Objects.requireNonNull(bankReference, "bankReference");
+		return jdbc.query(SELECT_CONFIRMED_BANK_TX_BY_REF_SQL, TX_MAPPER, bankReference);
 	}
 
 	public List<TransactionHistoryRow> findStalePendingDeposits(Instant olderThan) {
