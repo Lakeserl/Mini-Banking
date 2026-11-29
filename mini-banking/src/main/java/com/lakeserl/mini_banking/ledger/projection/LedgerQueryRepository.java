@@ -1,11 +1,10 @@
 package com.lakeserl.mini_banking.ledger.projection;
 
+import java.sql.Array;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -100,33 +99,35 @@ public class LedgerQueryRepository {
 				OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC));
 	}
 
+	private static final String ACCOUNT_NET_BY_TRANSACTIONS_SQL = """
+			SELECT transaction_id,
+			       SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END) AS net_amount
+			FROM ledger_entries
+			WHERE account_id = ?
+			  AND transaction_id = ANY(?)
+			GROUP BY transaction_id
+			""";
+
 	public Map<UUID, Long> accountNetCreditMinusDebitByTransactions(String accountId, Collection<UUID> transactionIds) {
 		requireAccountId(accountId);
 		Objects.requireNonNull(transactionIds, "transactionIds");
 		if (transactionIds.isEmpty()) {
 			return Map.of();
 		}
-		List<UUID> distinct = transactionIds.stream().filter(Objects::nonNull).distinct().toList();
-		if (distinct.isEmpty()) {
+		UUID[] idArray = transactionIds.stream().filter(Objects::nonNull).distinct().toArray(UUID[]::new);
+		if (idArray.length == 0) {
 			return Map.of();
 		}
-		String placeholders = String.join(", ", Collections.nCopies(distinct.size(), "?"));
-		String sql = """
-				SELECT transaction_id,
-				       SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END) AS net_amount
-				FROM ledger_entries
-				WHERE account_id = ?
-				  AND transaction_id IN (""" + placeholders + """
-				)
-				GROUP BY transaction_id
-				""";
-		List<Object> params = new ArrayList<>(distinct.size() + 1);
-		params.add(accountId);
-		params.addAll(distinct);
 		Map<UUID, Long> result = new LinkedHashMap<>();
-		jdbc.query(sql, rs -> {
+		jdbc.query(conn -> {
+			var ps = conn.prepareStatement(ACCOUNT_NET_BY_TRANSACTIONS_SQL);
+			ps.setString(1, accountId);
+			Array sqlArray = conn.createArrayOf("uuid", idArray);
+			ps.setArray(2, sqlArray);
+			return ps;
+		}, rs -> {
 			result.put(rs.getObject("transaction_id", UUID.class), rs.getLong("net_amount"));
-		}, params.toArray());
+		});
 		return result;
 	}
 

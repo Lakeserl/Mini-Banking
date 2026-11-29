@@ -46,7 +46,7 @@ import tools.jackson.databind.json.JsonMapper;
  * <ul>
  *   <li>Every 5 minutes (configurable): settles stale {@code PENDING} deposits and withdrawals
  *       without escalating transient bank timeouts as alerts.</li>
- *   <li>Daily at 00:15 {@code Asia/Ho_Chi_Minh}: compares bank statements against settled system
+ *   <li>Daily at 00:16 {@code Asia/Ho_Chi_Minh}: compares bank statements against settled system
  *       transactions, escalates {@code PENDING} items unresolved past the escalation threshold
  *       (default 24h), and ensures {@code FAILED} withdrawals within the lookback window are compensated.</li>
  * </ul>

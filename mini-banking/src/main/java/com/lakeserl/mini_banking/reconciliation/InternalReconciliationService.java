@@ -228,7 +228,7 @@ public class InternalReconciliationService {
 		ProjectionAuditResult audit = executeInReadOnlyRepeatableRead(
 				() -> auditWalletProjectionsReadOnly(checkedAt));
 		if (audit.truncated()) {
-			log.warn("Wallet projection audit reached run budget (maxWalletsPerRun={}, maxDurationMs={}); remaining wallets deferred to next run",
+			log.warn("Wallet projection audit reached run budget (maxWalletsPerRun={}, maxDurationMs={}); remaining wallets were skipped in this run — increase max-wallets-per-run or max-duration-ms if needed",
 					maxWalletsPerRun, maxDurationMs);
 		}
 
@@ -347,8 +347,7 @@ public class InternalReconciliationService {
 					truncated = true;
 					break;
 				}
-				int remaining = maxWalletsPerRun - inspected;
-				int fetchLimit = Math.min(walletBatchSize, remaining);
+				int fetchLimit = walletBatchSize;
 				List<WalletBalanceRow> projectedBatch = queryRepository.findBalancesBatch(afterProjectedId, fetchLimit);
 				if (projectedBatch.isEmpty()) {
 					break;

@@ -41,6 +41,10 @@ public class PostgresMockBankGateway implements MockBankGateway {
 			    reason = EXCLUDED.reason,
 			    recorded_at = EXCLUDED.recorded_at
 			WHERE mock_bank_transactions.status = 'TIMEOUT'
+			  AND mock_bank_transactions.tx_type = EXCLUDED.tx_type
+			  AND mock_bank_transactions.transaction_id = EXCLUDED.transaction_id
+			  AND mock_bank_transactions.amount = EXCLUDED.amount
+			  AND mock_bank_transactions.currency = EXCLUDED.currency
 			""";
 
 	private static final String SELECT_BY_REF_SQL = """
@@ -102,7 +106,7 @@ public class PostgresMockBankGateway implements MockBankGateway {
 		DepositVerificationResult decision = MockBankDecisionRules.depositResult(VerificationStatus.SUCCESS, bankReference);
 		BankTransaction stored = persistAndRead(bankReference, "DEPOSIT", depositId, amount,
 				decision.status().name(), decision.reason());
-		return MockBankDecisionRules.toDepositResult(stored);
+		return MockBankDecisionRules.toDepositResult(stored, depositId, amount);
 	}
 
 	@Override
@@ -113,7 +117,7 @@ public class PostgresMockBankGateway implements MockBankGateway {
 		PayoutResult decision = MockBankDecisionRules.payoutResult(PayoutStatus.SUCCESS, bankReference, bankAccount);
 		BankTransaction stored = persistAndRead(bankReference, "PAYOUT", withdrawalId, amount,
 				decision.status().name(), decision.reason());
-		return MockBankDecisionRules.toPayoutResult(stored);
+		return MockBankDecisionRules.toPayoutResult(stored, withdrawalId, amount);
 	}
 
 	@Override

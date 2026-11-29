@@ -125,10 +125,11 @@ public class ReconciliationIssueRepository {
 
 	/**
 	 * Opens a new {@code OPEN} reconciliation issue unless the latest row for {@code dedupeKey} is
-	 * already {@code OPEN} or was {@code RESOLVED} with identical {@code detailsJson}.
+	 * already {@code OPEN} or was human-{@code RESOLVED} (i.e. {@code resolved_by IS DISTINCT FROM 'SYSTEM_RECONCILIATION'})
+	 * with identical {@code detailsJson}. Issues auto-resolved by {@code SYSTEM_RECONCILIATION} reopen on flap.
 	 *
 	 * @return {@code true} if a new issue was created, {@code false} if suppressed by an existing open
-	 *         or identically-detailed resolved issue.
+	 *         or identically-detailed human-resolved issue.
 	 */
 	public boolean openIfAbsent(ReconciliationIssueType issueType, String dedupeKey, String detailsJson,
 			Instant detectedAt) {

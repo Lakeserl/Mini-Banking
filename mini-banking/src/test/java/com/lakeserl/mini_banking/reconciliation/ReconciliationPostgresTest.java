@@ -364,8 +364,7 @@ class ReconciliationPostgresTest {
 		backdateTransactionHistory(depositId, Instant.now().minus(Duration.ofMinutes(10)));
 
 		// Bank later reports SUCCESS for the same ref but with a different amount (999,000 != 250,000)
-		mockBank.presetDeposit(ref, VerificationStatus.SUCCESS);
-		mockBank.verifyDeposit(depositId, Money.vnd(999_000), ref);
+		mockBank.recordDepositTransaction(ref, depositId, Money.vnd(999_000), VerificationStatus.SUCCESS, Instant.now());
 
 		bankReconciliation.reconcileStalePendingTransactions();
 

@@ -501,6 +501,54 @@ class InternalReconciliationServiceUnitTest {
 		verify(queryRepository, never()).findWalletEventSummariesBatch(w2, 2);
 	}
 
+	@Test
+	void orphanScanUsesFullBatchSizeEvenWhenRemainingBudgetIsSmall() {
+		UUID owner = UUID.randomUUID();
+		UUID w1 = UUID.fromString("00000000-0000-0000-0000-000000000051");
+		UUID w2 = UUID.fromString("00000000-0000-0000-0000-000000000052");
+		UUID w3 = UUID.fromString("00000000-0000-0000-0000-000000000053");
+		UUID w4 = UUID.fromString("00000000-0000-0000-0000-000000000054");
+
+		Wallet wallet1 = Wallet.open(w1, owner, Currency.VND);
+		wallet1.markCommitted();
+		Wallet wallet2 = Wallet.open(w2, owner, Currency.VND);
+		wallet2.markCommitted();
+		Wallet wallet3 = Wallet.open(w3, owner, Currency.VND);
+		wallet3.markCommitted();
+		Wallet wallet4 = Wallet.open(w4, owner, Currency.VND);
+		wallet4.markCommitted();
+
+		// maxWalletsPerRun = 5, walletBatchSize = 500, 4 wallets in Pass 1 -> remaining = 1; Pass 2 MUST still fetch 500, not 1!
+		InternalReconciliationService nearCapService = new InternalReconciliationService(
+				ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository,
+				Clock.fixed(NOW, ZoneOffset.UTC), false, 500, 300L, 300L, 300L, 5, 60_000L, null, null);
+
+		when(queryRepository.findWalletEventSummariesBatch(null, 5)).thenReturn(List.of(
+				new WalletEventSummary(w1, 1L, NOW),
+				new WalletEventSummary(w2, 1L, NOW),
+				new WalletEventSummary(w3, 1L, NOW),
+				new WalletEventSummary(w4, 1L, NOW)));
+		when(queryRepository.findBalancesByIds(List.of(w1, w2, w3, w4))).thenReturn(Map.of(
+				w1, new WalletBalanceRow(w1, owner, "VND", 0L, "ACTIVE", 1L, NOW),
+				w2, new WalletBalanceRow(w2, owner, "VND", 0L, "ACTIVE", 1L, NOW),
+				w3, new WalletBalanceRow(w3, owner, "VND", 0L, "ACTIVE", 1L, NOW),
+				w4, new WalletBalanceRow(w4, owner, "VND", 0L, "ACTIVE", 1L, NOW)));
+		when(walletRepository.load(w1)).thenReturn(Optional.of(wallet1));
+		when(walletRepository.load(w2)).thenReturn(Optional.of(wallet2));
+		when(walletRepository.load(w3)).thenReturn(Optional.of(wallet3));
+		when(walletRepository.load(w4)).thenReturn(Optional.of(wallet4));
+		when(queryRepository.findBalancesBatch(null, 500)).thenReturn(List.of(
+				new WalletBalanceRow(w1, owner, "VND", 0L, "ACTIVE", 1L, NOW),
+				new WalletBalanceRow(w2, owner, "VND", 0L, "ACTIVE", 1L, NOW),
+				new WalletBalanceRow(w3, owner, "VND", 0L, "ACTIVE", 1L, NOW),
+				new WalletBalanceRow(w4, owner, "VND", 0L, "ACTIVE", 1L, NOW)));
+
+		nearCapService.run();
+
+		verify(queryRepository).findBalancesBatch(null, 500);
+		verify(queryRepository, never()).findBalancesBatch(any(), eq(1));
+	}
+
 	private static TransferSagaSummary sagaSummary(UUID id, long amount, TransferStatus status, Instant ts) {
 		return new TransferSagaSummary(id, UUID.randomUUID(), UUID.randomUUID(), amount, Currency.VND,
 				TransferType.STANDARD, null, status, 0, null, ts, ts);

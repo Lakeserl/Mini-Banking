@@ -46,6 +46,19 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 		presetPayoutStatuses.put(withdrawalId, status);
 	}
 
+	/** Test helper to record or update a bank-side deposit settlement directly. */
+	public void recordDepositTransaction(String bankReference, UUID depositId, Money amount,
+			VerificationStatus status, Instant recordedAt) {
+		Objects.requireNonNull(bankReference, "bankReference must not be null");
+		Objects.requireNonNull(depositId, "depositId must not be null");
+		Objects.requireNonNull(amount, "amount must not be null");
+		Objects.requireNonNull(status, "status must not be null");
+		Objects.requireNonNull(recordedAt, "recordedAt must not be null");
+		DepositVerificationResult result = MockBankDecisionRules.depositResult(status, bankReference);
+		transactions.put(bankReference, new BankTransaction(bankReference, "DEPOSIT", depositId, amount,
+				result.status().name(), result.reason(), recordedAt));
+	}
+
 	/** Test helper to record or update a bank-side payout settlement directly. */
 	public void recordPayoutTransaction(UUID withdrawalId, Money amount, PayoutStatus status, Instant recordedAt) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
@@ -75,8 +88,12 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 		Objects.requireNonNull(depositId, "depositId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		Objects.requireNonNull(bankReference, "bankReference must not be null");
+		if (bankReference.isBlank()) {
+			throw new IllegalArgumentException("bankReference must not be blank");
+		}
 		BankTransaction tx = transactions.compute(bankReference, (ref, existing) -> {
-			if (existing != null && MockBankDecisionRules.isTerminalStatus(existing.status())) {
+			if (existing != null && (MockBankDecisionRules.isTerminalStatus(existing.status())
+					|| !MockBankDecisionRules.matchesTransaction(existing, "DEPOSIT", depositId, amount))) {
 				return existing;
 			}
 			VerificationStatus status = presetDepositStatuses.getOrDefault(ref, VerificationStatus.SUCCESS);
@@ -84,7 +101,7 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 			return new BankTransaction(ref, "DEPOSIT", depositId, amount,
 					result.status().name(), result.reason(), clock.instant());
 		});
-		return MockBankDecisionRules.toDepositResult(tx);
+		return MockBankDecisionRules.toDepositResult(tx, depositId, amount);
 	}
 
 	@Override
@@ -92,9 +109,10 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		String bankReference = MockBankDecisionRules.payoutBankReference(withdrawalId);
-		// Freeze ONLY terminal payout outcomes (SUCCESS/REJECTED) so TIMEOUT remains retryable.
+		// Freeze terminal outcomes (SUCCESS/REJECTED) and protect existing records for different transactions.
 		BankTransaction tx = transactions.compute(bankReference, (ref, existing) -> {
-			if (existing != null && MockBankDecisionRules.isTerminalStatus(existing.status())) {
+			if (existing != null && (MockBankDecisionRules.isTerminalStatus(existing.status())
+					|| !MockBankDecisionRules.matchesTransaction(existing, "PAYOUT", withdrawalId, amount))) {
 				return existing;
 			}
 			PayoutStatus status = presetPayoutStatuses.getOrDefault(withdrawalId, PayoutStatus.SUCCESS);
@@ -102,7 +120,7 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 			return new BankTransaction(ref, "PAYOUT", withdrawalId, amount,
 					result.status().name(), result.reason(), clock.instant());
 		});
-		return MockBankDecisionRules.toPayoutResult(tx);
+		return MockBankDecisionRules.toPayoutResult(tx, withdrawalId, amount);
 	}
 
 	@Override

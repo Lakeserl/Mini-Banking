@@ -8,10 +8,13 @@ import com.lakeserl.mini_banking.mockbank.MockBankGateway.DepositVerificationRes
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.PayoutResult;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.PayoutStatus;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.VerificationStatus;
+import com.lakeserl.mini_banking.shared.domain.Money;
 import com.lakeserl.mini_banking.withdrawal.domain.Withdrawal;
 
 /** Shared deterministic status, reference, and masking rules across mock bank gateway implementations. */
 final class MockBankDecisionRules {
+
+	static final String CONFLICT_REASON = "Bank reference belongs to a different transaction";
 
 	private MockBankDecisionRules() {
 	}
@@ -25,6 +28,14 @@ final class MockBankDecisionRules {
 		return "SUCCESS".equals(status) || "REJECTED".equals(status);
 	}
 
+	static boolean matchesTransaction(BankTransaction tx, String expectedType, UUID expectedTransactionId,
+			Money expectedAmount) {
+		return tx != null
+				&& Objects.equals(expectedType, tx.type())
+				&& Objects.equals(expectedTransactionId, tx.transactionId())
+				&& Objects.equals(expectedAmount, tx.amount());
+	}
+
 	static DepositVerificationResult depositResult(VerificationStatus status, String bankReference) {
 		Objects.requireNonNull(status, "status must not be null");
 		Objects.requireNonNull(bankReference, "bankReference must not be null");
@@ -35,7 +46,10 @@ final class MockBankDecisionRules {
 		};
 	}
 
-	static DepositVerificationResult toDepositResult(BankTransaction tx) {
+	static DepositVerificationResult toDepositResult(BankTransaction tx, UUID expectedDepositId, Money expectedAmount) {
+		if (!matchesTransaction(tx, "DEPOSIT", expectedDepositId, expectedAmount)) {
+			return DepositVerificationResult.rejected(CONFLICT_REASON);
+		}
 		return switch (tx.status()) {
 			case "SUCCESS" -> DepositVerificationResult.success(tx.bankReference());
 			case "REJECTED" -> DepositVerificationResult.rejected(tx.reason());
@@ -54,7 +68,10 @@ final class MockBankDecisionRules {
 		};
 	}
 
-	static PayoutResult toPayoutResult(BankTransaction tx) {
+	static PayoutResult toPayoutResult(BankTransaction tx, UUID expectedWithdrawalId, Money expectedAmount) {
+		if (!matchesTransaction(tx, "PAYOUT", expectedWithdrawalId, expectedAmount)) {
+			return PayoutResult.rejected(CONFLICT_REASON);
+		}
 		return switch (tx.status()) {
 			case "SUCCESS" -> PayoutResult.success(tx.bankReference());
 			case "REJECTED" -> PayoutResult.rejected(tx.reason());

@@ -1,5 +1,6 @@
 package com.lakeserl.mini_banking.transfer.infrastructure;
 
+import java.sql.Array;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -7,7 +8,6 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -275,24 +275,31 @@ public class TransferSagaStateStore {
 				OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC));
 	}
 
+	private static final String FIND_BY_IDS_SQL = """
+			SELECT transfer_id, source_wallet_id, dest_wallet_id, amount, currency,
+			       transfer_type, original_transfer_id, status, retry_count, failure_reason,
+			       created_at, updated_at
+			FROM transfer_saga_state
+			WHERE transfer_id = ANY(?)
+			""";
+
 	public Map<UUID, TransferSagaSummary> findByIds(Collection<UUID> transferIds) {
 		Objects.requireNonNull(transferIds, "transferIds must not be null");
 		if (transferIds.isEmpty()) {
 			return Map.of();
 		}
-		List<UUID> distinct = transferIds.stream().filter(Objects::nonNull).distinct().toList();
-		if (distinct.isEmpty()) {
+		UUID[] idArray = transferIds.stream().filter(Objects::nonNull).distinct().toArray(UUID[]::new);
+		if (idArray.length == 0) {
 			return Map.of();
 		}
-		String placeholders = String.join(", ", Collections.nCopies(distinct.size(), "?"));
-		String sql = """
-				SELECT transfer_id, source_wallet_id, dest_wallet_id, amount, currency,
-				       transfer_type, original_transfer_id, status, retry_count, failure_reason,
-				       created_at, updated_at
-				FROM transfer_saga_state
-				WHERE transfer_id IN (""" + placeholders + ")";
+		List<TransferSagaSummary> rows = jdbc.query(conn -> {
+			var ps = conn.prepareStatement(FIND_BY_IDS_SQL);
+			Array sqlArray = conn.createArrayOf("uuid", idArray);
+			ps.setArray(1, sqlArray);
+			return ps;
+		}, SUMMARY_ROW_MAPPER);
 		Map<UUID, TransferSagaSummary> result = new LinkedHashMap<>();
-		for (TransferSagaSummary summary : jdbc.query(sql, SUMMARY_ROW_MAPPER, distinct.toArray())) {
+		for (TransferSagaSummary summary : rows) {
 			result.put(summary.transferId(), summary);
 		}
 		return result;
