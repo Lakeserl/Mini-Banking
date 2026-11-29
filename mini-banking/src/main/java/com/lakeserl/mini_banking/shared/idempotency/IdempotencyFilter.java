@@ -21,6 +21,7 @@ import jakarta.servlet.http.HttpServletResponse;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.http.server.PathContainer;
 import org.springframework.http.server.RequestPath;
@@ -125,7 +126,16 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 		String canonicalPath = pathWithinApp != null ? canonicalPath(pathWithinApp) : request.getRequestURI();
 		String hash = IdempotencyService.sha256(request.getMethod(), canonicalPath, cachedRequest.body());
 
-		Decision decision = idempotencyService.begin(userId, key, hash);
+		Decision decision;
+		try {
+			decision = idempotencyService.begin(userId, key, hash);
+		} catch (ConcurrencyFailureException ex) {
+			log.warn("Idempotency concurrency conflict for user {}", userId, ex);
+			response.setHeader("Retry-After", "1");
+			writeJsonError(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE",
+					"Temporary concurrency conflict; please retry");
+			return;
+		}
 		switch (decision) {
 			case Decision.InProgress() -> {
 				writeJsonError(response, HttpServletResponse.SC_CONFLICT, "IDEMPOTENCY_IN_PROGRESS",

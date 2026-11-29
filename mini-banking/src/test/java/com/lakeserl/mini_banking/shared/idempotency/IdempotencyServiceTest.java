@@ -1,13 +1,33 @@
 package com.lakeserl.mini_banking.shared.idempotency;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Import;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.lakeserl.mini_banking.PostgresDataTest;
 import com.lakeserl.mini_banking.shared.idempotency.IdempotencyService.Decision;
@@ -133,5 +153,91 @@ class IdempotencyServiceTest {
 				userId, expiredKey);
 
 		assertThat(service.cleanupExpired()).isGreaterThanOrEqualTo(1);
+	}
+
+	@Test
+	void hashMismatchTakesPrecedenceOverInProgressAndRetrying() {
+		UUID userId = UUID.randomUUID();
+		String key = "hash-first-" + UUID.randomUUID();
+		String hashA = IdempotencyService.sha256("POST", "/api/wallets/1/deposit", "{\"amount\":100}".getBytes());
+		String hashB = IdempotencyService.sha256("POST", "/api/wallets/1/deposit", "{\"amount\":999}".getBytes());
+
+		UUID token1 = ((Decision.Acquired) service.begin(userId, key, hashA)).leaseToken();
+		assertThat(service.begin(userId, key, hashB)).isInstanceOf(Decision.HashMismatch.class);
+
+		service.markPending(userId, key, token1);
+		assertThat(service.begin(userId, key, hashA)).isInstanceOf(Decision.Acquired.class);
+		assertThat(service.begin(userId, key, hashB)).isInstanceOf(Decision.HashMismatch.class);
+	}
+
+	@Test
+	void exhaustingThreeBeginAttemptsThrowsConcurrencyFailureException() {
+		JdbcTemplate mockJdbc = mock(JdbcTemplate.class);
+		when(mockJdbc.update(anyString(), any(Object[].class))).thenReturn(0);
+		when(mockJdbc.query(anyString(), any(RowMapper.class), any(Object[].class))).thenReturn(List.of());
+
+		PlatformTransactionManager noopTxManager = new PlatformTransactionManager() {
+			@Override
+			public TransactionStatus getTransaction(TransactionDefinition definition) {
+				return new SimpleTransactionStatus();
+			}
+
+			@Override
+			public void commit(TransactionStatus status) {
+			}
+
+			@Override
+			public void rollback(TransactionStatus status) {
+			}
+		};
+		IdempotencyService contendingService = new IdempotencyService(mockJdbc, new TransactionTemplate(noopTxManager));
+
+		assertThatThrownBy(() -> contendingService.begin(UUID.randomUUID(), "contended-key", "hash-1"))
+				.isInstanceOf(ConcurrencyFailureException.class);
+	}
+
+	@Test
+	void concurrentReclaimOfExpiredAndStaleKeysAwardsExactlyOneLease() throws Exception {
+		UUID userId = UUID.randomUUID();
+		String expiredKey = "race-expired-" + UUID.randomUUID();
+		String hash = IdempotencyService.sha256("POST", "/api/transfers", "{\"amount\":50000}".getBytes());
+
+		UUID initialToken = ((Decision.Acquired) service.begin(userId, expiredKey, hash)).leaseToken();
+		service.complete(userId, expiredKey, initialToken, 200, "{\"ok\":true}");
+		jdbc.update("UPDATE idempotency_keys SET expires_at = now() - interval '1 minute' WHERE user_id = ? AND idempotency_key = ?",
+				userId, expiredKey);
+
+		int threads = 8;
+		ExecutorService pool = Executors.newFixedThreadPool(threads);
+		try {
+			CountDownLatch ready = new CountDownLatch(threads);
+			CountDownLatch start = new CountDownLatch(1);
+			List<Future<Decision>> futures = new ArrayList<>();
+			for (int i = 0; i < threads; i++) {
+				Callable<Decision> task = () -> {
+					ready.countDown();
+					start.await(5, TimeUnit.SECONDS);
+					return service.begin(userId, expiredKey, hash);
+				};
+				futures.add(pool.submit(task));
+			}
+			assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+			start.countDown();
+
+			long acquired = 0;
+			long inProgress = 0;
+			for (Future<Decision> future : futures) {
+				Decision d = future.get(10, TimeUnit.SECONDS);
+				if (d instanceof Decision.Acquired) {
+					acquired++;
+				} else if (d instanceof Decision.InProgress) {
+					inProgress++;
+				}
+			}
+			assertThat(acquired).isEqualTo(1);
+			assertThat(inProgress).isEqualTo(threads - 1);
+		} finally {
+			pool.shutdownNow();
+		}
 	}
 }

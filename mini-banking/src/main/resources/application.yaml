@@ -6,6 +6,14 @@ spring:
     name: mini-banking
   lifecycle:
     timeout-per-shutdown-phase: 30s
+  task:
+    scheduling:
+      pool:
+        size: 4
+      thread-name-prefix: mb-sched-
+      shutdown:
+        await-termination: true
+        await-termination-period: 25s
   jpa:
     open-in-view: false
     hibernate:

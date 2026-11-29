@@ -12,7 +12,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -29,6 +31,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class IdempotencyService {
 
 	public static final long DEFAULT_IN_PROGRESS_LEASE_SECONDS = 120L;
+	public static final int MAX_BEGIN_ATTEMPTS = 3;
 	private static final Logger log = LoggerFactory.getLogger(IdempotencyService.class);
 
 	public sealed interface Decision {
@@ -50,6 +53,17 @@ public class IdempotencyService {
 
 	private record StoredResponse(int status, String body) {
 	}
+
+	private record ExistingKeyRow(String requestHash, String status, String responsePayload,
+			boolean expired, boolean leaseStale) {
+	}
+
+	private static final RowMapper<ExistingKeyRow> EXISTING_ROW_MAPPER = (rs, rowNum) -> new ExistingKeyRow(
+			rs.getString("request_hash"),
+			rs.getString("status"),
+			rs.getString("response_payload"),
+			rs.getBoolean("expired"),
+			rs.getBoolean("lease_stale"));
 
 	private final JdbcTemplate jdbc;
 	private final TransactionTemplate tx;
@@ -81,64 +95,65 @@ public class IdempotencyService {
 		Objects.requireNonNull(requestHash, "requestHash must not be null");
 
 		return tx.execute(status -> {
-			jdbc.update("""
-					DELETE FROM idempotency_keys
-					WHERE user_id = ? AND idempotency_key = ?
-					  AND (expires_at <= now()
-					       OR (status = 'IN_PROGRESS' AND created_at <= now() - make_interval(secs => ?)))
-					""", userId, idempotencyKey, (double) inProgressLeaseSeconds);
-
-			jdbc.update("""
-					UPDATE idempotency_keys
-					SET status = 'PENDING', lease_token = NULL
-					WHERE user_id = ? AND idempotency_key = ?
-					  AND status = 'RETRYING'
-					  AND expires_at > now()
-					  AND created_at <= now() - make_interval(secs => ?)
-					""", userId, idempotencyKey, (double) inProgressLeaseSeconds);
-
-			UUID leaseToken = UUID.randomUUID();
-			int inserted = jdbc.update("""
-					INSERT INTO idempotency_keys (user_id, idempotency_key, request_hash, status, lease_token, created_at, expires_at)
-					VALUES (?, ?, ?, 'IN_PROGRESS', ?, now(), now() + interval '24 hours')
-					ON CONFLICT (user_id, idempotency_key) DO NOTHING
-					""", userId, idempotencyKey, requestHash, leaseToken);
-			if (inserted == 1) {
-				return new Decision.Acquired(leaseToken);
-			}
-
-			int retried = jdbc.update("""
-					UPDATE idempotency_keys
-					SET status = 'RETRYING', lease_token = ?, created_at = now()
-					WHERE user_id = ? AND idempotency_key = ?
-					  AND status = 'PENDING' AND request_hash = ? AND expires_at > now()
-					""", leaseToken, userId, idempotencyKey, requestHash);
-			if (retried == 1) {
-				return new Decision.Acquired(leaseToken);
-			}
-
-			List<Decision> rows = jdbc.query("""
-					SELECT request_hash, status, response_payload::text
-					FROM idempotency_keys
-					WHERE user_id = ? AND idempotency_key = ?
-					""", (rs, rowNum) -> {
-				String existingHash = rs.getString("request_hash");
-				String rowStatus = rs.getString("status");
-				String payload = rs.getString("response_payload");
-				if ("IN_PROGRESS".equals(rowStatus) || "RETRYING".equals(rowStatus)) {
-					return new Decision.InProgress();
+			for (int attempt = 0; attempt < MAX_BEGIN_ATTEMPTS; attempt++) {
+				UUID leaseToken = UUID.randomUUID();
+				int inserted = jdbc.update("""
+						INSERT INTO idempotency_keys (user_id, idempotency_key, request_hash, status, lease_token, created_at, expires_at)
+						VALUES (?, ?, ?, 'IN_PROGRESS', ?, now(), now() + interval '24 hours')
+						ON CONFLICT (user_id, idempotency_key) DO NOTHING
+						""", userId, idempotencyKey, requestHash, leaseToken);
+				if (inserted == 1) {
+					return new Decision.Acquired(leaseToken);
 				}
-				if (!existingHash.equals(requestHash)) {
+
+				List<ExistingKeyRow> rows = jdbc.query("""
+						SELECT request_hash,
+						       status,
+						       response_payload::text AS response_payload,
+						       (expires_at <= now()) AS expired,
+						       (created_at <= now() - make_interval(secs => ?)) AS lease_stale
+						FROM idempotency_keys
+						WHERE user_id = ? AND idempotency_key = ?
+						FOR UPDATE
+						""", EXISTING_ROW_MAPPER, (double) inProgressLeaseSeconds, userId, idempotencyKey);
+
+				if (rows.isEmpty()) {
+					continue;
+				}
+
+				ExistingKeyRow existing = rows.getFirst();
+				if (existing.expired() || ("IN_PROGRESS".equals(existing.status()) && existing.leaseStale())) {
+					jdbc.update("""
+							UPDATE idempotency_keys
+							SET request_hash = ?, status = 'IN_PROGRESS', response_payload = NULL,
+							    lease_token = ?, created_at = now(), expires_at = now() + interval '24 hours'
+							WHERE user_id = ? AND idempotency_key = ?
+							""", requestHash, leaseToken, userId, idempotencyKey);
+					return new Decision.Acquired(leaseToken);
+				}
+
+				if (!requestHash.equals(existing.requestHash())) {
 					return new Decision.HashMismatch();
 				}
-				if ("COMPLETED".equals(rowStatus) && payload != null) {
-					StoredResponse stored = mapper.readValue(payload, StoredResponse.class);
+
+				if ("COMPLETED".equals(existing.status()) && existing.responsePayload() != null) {
+					StoredResponse stored = mapper.readValue(existing.responsePayload(), StoredResponse.class);
 					return new Decision.Completed(stored.status(), stored.body());
 				}
-				return new Decision.InProgress();
-			}, userId, idempotencyKey);
 
-			return rows.isEmpty() ? new Decision.InProgress() : rows.getFirst();
+				if ("PENDING".equals(existing.status()) || ("RETRYING".equals(existing.status()) && existing.leaseStale())) {
+					jdbc.update("""
+							UPDATE idempotency_keys
+							SET status = 'RETRYING', lease_token = ?, created_at = now()
+							WHERE user_id = ? AND idempotency_key = ?
+							""", leaseToken, userId, idempotencyKey);
+					return new Decision.Acquired(leaseToken);
+				}
+
+				return new Decision.InProgress();
+			}
+			throw new ConcurrencyFailureException(
+					"Failed to acquire idempotency key after " + MAX_BEGIN_ATTEMPTS + " attempts");
 		});
 	}
 

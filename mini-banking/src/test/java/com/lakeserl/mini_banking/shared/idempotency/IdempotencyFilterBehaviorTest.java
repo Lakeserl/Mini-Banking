@@ -23,6 +23,7 @@ import jakarta.servlet.http.HttpServletResponseWrapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -296,5 +297,26 @@ class IdempotencyFilterBehaviorTest {
 		assertThat(response.getStatus()).isEqualTo(422);
 		assertThat(response.getContentAsString()).isEqualTo("{\"error\":\"INSUFFICIENT_FUNDS\"}");
 		verify(idempotencyService).release(userId, "tx-release-err", leaseToken);
+	}
+
+	@Test
+	void concurrencyFailureDuringBeginReturns503JsonWithRetryAfterHeader() throws Exception {
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/transfers");
+		request.addHeader(IdempotencyFilter.HEADER, "tx-contention");
+		request.setContent("{\"amount\":100000}".getBytes(StandardCharsets.UTF_8));
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		FilterChain chain = mock(FilterChain.class);
+
+		when(idempotencyService.begin(any(), anyString(), anyString()))
+				.thenThrow(new ConcurrencyFailureException("Failed after 3 attempts"));
+
+		filter.doFilter(request, response, chain);
+
+		assertThat(response.getStatus()).isEqualTo(503);
+		assertThat(response.getHeader("Retry-After")).isEqualTo("1");
+		assertThat(response.getContentType()).startsWith("application/json");
+		assertThat(response.getContentAsString())
+				.isEqualTo("{\"error\":\"SERVICE_UNAVAILABLE\",\"message\":\"Temporary concurrency conflict; please retry\"}");
+		verify(chain, never()).doFilter(any(), any());
 	}
 }
