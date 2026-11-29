@@ -25,6 +25,7 @@ import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.mockbank.InMemoryMockBankGateway;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.BankStatementEntry;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.PayoutStatus;
+import com.lakeserl.mini_banking.mockbank.MockBankGateway.VerificationStatus;
 import com.lakeserl.mini_banking.query.api.QueryRepository;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService;
 import com.lakeserl.mini_banking.reconciliation.ReconciliationIssueRepository.ReconciliationIssue;
@@ -345,6 +346,44 @@ class ReconciliationPostgresTest {
 		// Cleanup synthetic corruptions so shared container stays consistent
 		jdbc.update("DELETE FROM wallet_balances WHERE wallet_id = ?", orphanWallet);
 		rebuildService.rebuildAll();
+	}
+
+	@Test
+	void bankReconciliationRejectsPendingDepositMismatchWithoutCreditingAndHandlesMalformedStatement() {
+		UUID walletId = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		UUID depositId = UUID.randomUUID();
+		String ref = "DEP-MISMATCH-" + UUID.randomUUID();
+
+		mockBank.presetDeposit(ref, VerificationStatus.TIMEOUT);
+		depositCommands.deposit(depositId, walletId, Money.vnd(250_000), ref);
+		rebuildService.rebuildAll();
+		backdateTransactionHistory(depositId, Instant.now().minus(Duration.ofMinutes(10)));
+
+		// Bank later reports SUCCESS for the same ref but with a different amount (999,000 != 250,000)
+		mockBank.presetDeposit(ref, VerificationStatus.SUCCESS);
+		mockBank.verifyDeposit(depositId, Money.vnd(999_000), ref);
+
+		bankReconciliation.reconcileStalePendingTransactions();
+
+		assertThat(walletRepository.load(walletId)).get().extracting(w -> w.balance()).isEqualTo(Money.vnd(0));
+		assertThat(findIssuesByDedupeKey("BANK_MISMATCH:PENDING_DEPOSIT:" + depositId))
+				.singleElement()
+				.satisfies(issue -> {
+					assertThat(issue.status()).isEqualTo(ReconciliationIssueStatus.OPEN);
+					assertThat(issue.detailsJson()).contains("PENDING_DEPOSIT_MISMATCH");
+				});
+
+		// Malformed statement entry (null amount) opens MALFORMED_STATEMENT without throwing NPE
+		Instant now = Instant.now();
+		LocalDate todayVn = now.atZone(BankReconciliationService.BANK_ZONE).toLocalDate();
+		String badRef = "BAD-STMT-" + UUID.randomUUID();
+		mockBank.addStatementEntry(new BankStatementEntry(badRef, "DEPOSIT", UUID.randomUUID(), null, "SUCCESS", now));
+
+		bankReconciliation.reconcileDate(todayVn);
+
+		assertThat(findIssuesByDedupeKey("BANK_MISMATCH:MALFORMED_STATEMENT:" + todayVn + ":" + badRef))
+				.singleElement()
+				.satisfies(issue -> assertThat(issue.detailsJson()).contains("MISSING_AMOUNT"));
 	}
 
 	private void backdateTransactionHistory(UUID transactionId, Instant ts) {

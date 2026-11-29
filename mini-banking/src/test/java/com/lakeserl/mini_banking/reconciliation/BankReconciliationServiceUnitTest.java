@@ -15,12 +15,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
 import com.lakeserl.mini_banking.deposit.domain.DepositStatus;
@@ -378,6 +380,146 @@ class BankReconciliationServiceUnitTest {
 		verify(depositCommandHandler, never()).deposit(eq(verifiedDep), any(), any(), any());
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
 				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + unresolvedDep), anyString(), eq(NOW));
+	}
+
+	@Test
+	void malformedBankStatementEntriesOpenIssuesWithoutNpeAndContinueReconciliation() {
+		Instant txTime = Instant.parse("2026-11-21T04:00:00Z");
+		UUID validExtraId = UUID.randomUUID();
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE, BankReconciliationService.BANK_ZONE))
+				.thenReturn(Arrays.asList(
+						null,
+						new BankStatementEntry("BAD-STATUS", "DEPOSIT", UUID.randomUUID(), Money.vnd(10_000), null, txTime),
+						new BankStatementEntry("   ", "DEPOSIT", UUID.randomUUID(), Money.vnd(10_000), "SUCCESS", txTime),
+						new BankStatementEntry("BAD-AMT", "DEPOSIT", UUID.randomUUID(), null, "SUCCESS", txTime),
+						new BankStatementEntry("BAD-TYPE", " ", UUID.randomUUID(), Money.vnd(10_000), "SUCCESS", txTime),
+						new BankStatementEntry("BAD-TXID", "DEPOSIT", null, Money.vnd(10_000), "SUCCESS", txTime),
+						new BankStatementEntry("VALID-EXTRA", "DEPOSIT", validExtraId, Money.vnd(50_000), "SUCCESS", txTime)));
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+
+		assertThat(result.issuesOpened()).isEqualTo(7);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MALFORMED_STATEMENT:2026-11-21:INDEX:0"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MALFORMED_STATEMENT:2026-11-21:BAD-STATUS"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MALFORMED_STATEMENT:2026-11-21:BAD-AMT"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MALFORMED_STATEMENT:2026-11-21:BAD-TYPE"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MALFORMED_STATEMENT:2026-11-21:BAD-TXID"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:EXTRA_IN_BANK:2026-11-21:VALID-EXTRA"), anyString(), eq(NOW));
+	}
+
+	@Test
+	void settledSystemRowsWithMissingOrDuplicateBankRefOpenDedicatedIssuesWithoutSilentOverwrite() {
+		UUID walletId = UUID.randomUUID();
+		UUID nullRefTx = UUID.randomUUID();
+		UUID blankRefTx = UUID.randomUUID();
+		UUID firstDupTx = UUID.randomUUID();
+		UUID secondDupTx = UUID.randomUUID();
+		Instant txTime = Instant.parse("2026-11-21T04:00:00Z");
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE, BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of(
+						new BankStatementEntry("DUP-SYS-REF", "DEPOSIT", firstDupTx, Money.vnd(100_000), "SUCCESS", txTime)));
+		when(queryRepository.findSettledBankTransactions(any(), any()))
+				.thenReturn(List.of(
+						txRow(nullRefTx, walletId, "DEPOSIT", 50_000L, "CONFIRMED", null, txTime),
+						txRow(blankRefTx, walletId, "DEPOSIT", 60_000L, "CONFIRMED", "  ", txTime),
+						txRow(firstDupTx, walletId, "DEPOSIT", 100_000L, "CONFIRMED", "DUP-SYS-REF", txTime),
+						txRow(secondDupTx, walletId, "DEPOSIT", 999_000L, "CONFIRMED", "DUP-SYS-REF", txTime)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+
+		assertThat(result.issuesOpened()).isEqualTo(3);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MISSING_BANK_REF:2026-11-21:" + nullRefTx), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MISSING_BANK_REF:2026-11-21:" + blankRefTx), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:DUPLICATE_IN_SYSTEM:2026-11-21:DUP-SYS-REF"), anyString(), eq(NOW));
+		// First entry kept (matches bank 100,000 + firstDupTx), so no AMOUNT_MISMATCH opened
+		verify(issueRepository, never()).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:AMOUNT_MISMATCH:2026-11-21:DUP-SYS-REF"), anyString(), any());
+	}
+
+	@Test
+	void statementComparisonDetectsCurrencyAndTransactionIdMismatch() {
+		UUID walletId = UUID.randomUUID();
+		UUID depTxId = UUID.randomUUID();
+		UUID otherTxId = UUID.randomUUID();
+		UUID currencyTxId = UUID.randomUUID();
+		Instant txTime = Instant.parse("2026-11-21T04:00:00Z");
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE, BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of(
+						new BankStatementEntry("REF-TX-MISMATCH", "DEPOSIT", otherTxId, Money.vnd(100_000), "SUCCESS", txTime),
+						new BankStatementEntry("REF-CUR-MISMATCH", "DEPOSIT", currencyTxId, Money.vnd(100_000), "SUCCESS", txTime)));
+		when(queryRepository.findSettledBankTransactions(any(), any()))
+				.thenReturn(List.of(
+						txRow(depTxId, walletId, "DEPOSIT", 100_000L, "CONFIRMED", "REF-TX-MISMATCH", txTime),
+						new TransactionHistoryRow(2L, currencyTxId, walletId, "DEPOSIT", "IN", 100_000L, "USD",
+								"CONFIRMED", null, "BANK_SETTLEMENT", "REF-CUR-MISMATCH", null, null, txTime, txTime)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.reconcileDate(REPORT_DATE);
+
+		assertThat(result.issuesOpened()).isEqualTo(2);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:AMOUNT_MISMATCH:2026-11-21:REF-TX-MISMATCH"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:AMOUNT_MISMATCH:2026-11-21:REF-CUR-MISMATCH"), anyString(), eq(NOW));
+	}
+
+	@Test
+	void stalePendingDepositValidatesTypeTransactionIdAmountAndCurrencyBeforeSettling() {
+		UUID walletId = UUID.randomUUID();
+		UUID badTypeDep = UUID.randomUUID();
+		UUID badTxIdDep = UUID.randomUUID();
+		UUID badAmountDep = UUID.randomUUID();
+		UUID badCurrencyDep = UUID.randomUUID();
+		Instant oldTime = NOW.minusSeconds(600);
+
+		when(queryRepository.findStalePendingDeposits(NOW.minusSeconds(300)))
+				.thenReturn(List.of(
+						txRow(badTypeDep, walletId, "DEPOSIT", 100_000L, "PENDING", "REF-TYPE", oldTime),
+						txRow(badTxIdDep, walletId, "DEPOSIT", 100_000L, "PENDING", "REF-TXID", oldTime),
+						txRow(badAmountDep, walletId, "DEPOSIT", 100_000L, "PENDING", "REF-AMT", oldTime),
+						new TransactionHistoryRow(4L, badCurrencyDep, walletId, "DEPOSIT", "IN", 100_000L, "USD",
+								"PENDING", null, "BANK_SETTLEMENT", "REF-CUR", null, null, oldTime, oldTime)));
+		when(mockBankGateway.findTransaction("REF-TYPE")).thenReturn(Optional.of(
+				new BankTransaction("REF-TYPE", "PAYOUT", badTypeDep, Money.vnd(100_000), "SUCCESS", null, oldTime)));
+		when(mockBankGateway.findTransaction("REF-TXID")).thenReturn(Optional.of(
+				new BankTransaction("REF-TXID", "DEPOSIT", UUID.randomUUID(), Money.vnd(100_000), "SUCCESS", null, oldTime)));
+		when(mockBankGateway.findTransaction("REF-AMT")).thenReturn(Optional.of(
+				new BankTransaction("REF-AMT", "DEPOSIT", badAmountDep, Money.vnd(999_000), "SUCCESS", null, oldTime)));
+		when(mockBankGateway.findTransaction("REF-CUR")).thenReturn(Optional.of(
+				new BankTransaction("REF-CUR", "DEPOSIT", badCurrencyDep, Money.vnd(100_000), "SUCCESS", null, oldTime)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.reconcileStalePendingTransactions();
+
+		assertThat(result.issuesOpened()).isEqualTo(4);
+		verify(depositCommandHandler, never()).deposit(any(), any(), any(), any());
+		verify(issueRepository, never()).resolveOpenByDedupeKey(anyString(), anyString(), anyString(), any());
+
+		ArgumentCaptor<String> detailsCaptor = ArgumentCaptor.forClass(String.class);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + badTypeDep), detailsCaptor.capture(), eq(NOW));
+		assertThat(detailsCaptor.getValue()).contains("PENDING_DEPOSIT_MISMATCH");
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + badTxIdDep), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + badAmountDep), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + badCurrencyDep), anyString(), eq(NOW));
 	}
 
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,

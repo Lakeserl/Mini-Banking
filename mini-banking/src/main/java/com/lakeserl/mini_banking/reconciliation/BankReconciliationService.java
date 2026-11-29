@@ -8,9 +8,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -157,33 +157,79 @@ public class BankReconciliationService {
 		Instant dayEnd = date.plusDays(1).atStartOfDay(BANK_ZONE).toInstant();
 
 		List<BankStatementEntry> statement = mockBankGateway.getDailyStatement(date, BANK_ZONE);
+		if (statement == null) {
+			statement = List.of();
+		}
 		List<TransactionHistoryRow> settledSystem = queryRepository.findSettledBankTransactions(dayStart, dayEnd);
 
-		Map<String, BankStatementEntry> bankByRef = new HashMap<>();
+		Map<String, BankStatementEntry> bankByRef = new LinkedHashMap<>();
 		Set<String> duplicateRefs = new HashSet<>();
-		for (BankStatementEntry entry : statement) {
-			if (!"SUCCESS".equals(entry.status())) {
+		for (int i = 0; i < statement.size(); i++) {
+			BankStatementEntry entry = statement.get(i);
+			if (entry == null) {
+				if (openIssue("BANK_MISMATCH:MALFORMED_STATEMENT:" + date + ":INDEX:" + i,
+						malformedStatementDetails(date, i, null, "NULL_ENTRY"), checkedAt)) {
+					opened++;
+				}
 				continue;
 			}
-			if (bankByRef.containsKey(entry.bankReference())) {
-				if (duplicateRefs.add(entry.bankReference())) {
-					if (openIssue("BANK_MISMATCH:DUPLICATE:" + date + ":" + entry.bankReference(),
+			String status = entry.status();
+			if (status == null || status.isBlank()) {
+				String keyId = statementMalformedId(entry, i);
+				if (openIssue("BANK_MISMATCH:MALFORMED_STATEMENT:" + date + ":" + keyId,
+						malformedStatementDetails(date, i, entry, "MISSING_STATUS"), checkedAt)) {
+					opened++;
+				}
+				continue;
+			}
+			if (!"SUCCESS".equals(status)) {
+				continue;
+			}
+			String malformedReason = validateSuccessStatementEntry(entry);
+			if (malformedReason != null) {
+				String keyId = statementMalformedId(entry, i);
+				if (openIssue("BANK_MISMATCH:MALFORMED_STATEMENT:" + date + ":" + keyId,
+						malformedStatementDetails(date, i, entry, malformedReason), checkedAt)) {
+					opened++;
+				}
+				continue;
+			}
+			String ref = entry.bankReference();
+			if (bankByRef.containsKey(ref)) {
+				if (duplicateRefs.add(ref)) {
+					if (openIssue("BANK_MISMATCH:DUPLICATE:" + date + ":" + ref,
 							Map.of("kind", "DUPLICATE_IN_BANK", "date", date.toString(),
-									"bankReference", entry.bankReference()),
+									"bankReference", ref),
 							checkedAt)) {
 						opened++;
 					}
 				}
 			} else {
-				bankByRef.put(entry.bankReference(), entry);
+				bankByRef.put(ref, entry);
 			}
 		}
 
-		Map<String, TransactionHistoryRow> systemByRef = new HashMap<>();
+		Map<String, TransactionHistoryRow> systemByRef = new LinkedHashMap<>();
+		Set<String> duplicateSystemRefs = new HashSet<>();
 		for (TransactionHistoryRow row : settledSystem) {
-			if (row.bankReference() != null) {
-				systemByRef.put(row.bankReference(), row);
+			String ref = row.bankReference();
+			if (ref == null || ref.isBlank()) {
+				if (openIssue("BANK_MISMATCH:MISSING_BANK_REF:" + date + ":" + row.transactionId(),
+						missingBankRefDetails(date, row), checkedAt)) {
+					opened++;
+				}
+				continue;
 			}
+			if (systemByRef.containsKey(ref)) {
+				if (duplicateSystemRefs.add(ref)) {
+					if (openIssue("BANK_MISMATCH:DUPLICATE_IN_SYSTEM:" + date + ":" + ref,
+							duplicateInSystemDetails(date, ref, systemByRef.get(ref), row), checkedAt)) {
+						opened++;
+					}
+				}
+				continue;
+			}
+			systemByRef.put(ref, row);
 		}
 
 		for (Map.Entry<String, BankStatementEntry> e : bankByRef.entrySet()) {
@@ -199,12 +245,9 @@ public class BankReconciliationService {
 				}
 				continue;
 			}
-			String expectedBankType = "DEPOSIT".equals(sys.txType()) ? "DEPOSIT" : "PAYOUT";
-			if (sys.amount() != bank.amount().amount() || !expectedBankType.equals(bank.type())) {
+			if (!matchesStatementEntry(sys, bank)) {
 				if (openIssue("BANK_MISMATCH:AMOUNT_MISMATCH:" + date + ":" + ref,
-						Map.of("kind", "AMOUNT_MISMATCH", "date", date.toString(), "bankReference", ref,
-								"systemAmount", sys.amount(), "bankAmount", bank.amount().amount(),
-								"systemType", sys.txType(), "bankType", bank.type()),
+						statementMismatchDetails(date, ref, sys, bank),
 						checkedAt)) {
 					opened++;
 				}
@@ -240,12 +283,19 @@ public class BankReconciliationService {
 			String dedupeKey = boundDedupeKey("BANK_MISMATCH:PENDING_DEPOSIT:" + pending.transactionId());
 			String ref = pending.bankReference();
 			try {
-				Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
 				Optional<BankTransaction> bankTx = (ref == null || ref.isBlank())
 						? Optional.empty()
 						: mockBankGateway.findTransaction(ref);
 				if (bankTx.isPresent()
 						&& ("SUCCESS".equals(bankTx.get().status()) || "REJECTED".equals(bankTx.get().status()))) {
+					BankTransaction tx = bankTx.get();
+					if (!matchesPendingDeposit(pending, tx)) {
+						if (openIssue(dedupeKey, pendingDepositMismatchDetails(pending, ref, tx), checkedAt)) {
+							opened++;
+						}
+						continue;
+					}
+					Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
 					try {
 						DepositStatus settledStatus = depositCommandHandler.deposit(pending.transactionId(),
 								pending.walletId(), money, ref);
@@ -261,7 +311,7 @@ public class BankReconciliationService {
 										"depositId", pending.transactionId().toString(),
 										"walletId", pending.walletId().toString(),
 										"bankReference", ref != null ? ref : "",
-										"bankStatus", bankTx.get().status(),
+										"bankStatus", tx.status(),
 										"error", ex.getClass().getSimpleName()),
 								checkedAt)) {
 							opened++;
@@ -270,6 +320,7 @@ public class BankReconciliationService {
 				} else {
 					boolean settled = false;
 					if (ref != null && !ref.isBlank()) {
+						Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
 						settled = depositCommandHandler.settleIfAlreadyVerified(
 								pending.transactionId(), pending.walletId(), money, ref);
 					}
@@ -390,6 +441,123 @@ public class BankReconciliationService {
 			}
 		}
 		return opened;
+	}
+
+	private static String validateSuccessStatementEntry(BankStatementEntry entry) {
+		if (entry.bankReference() == null || entry.bankReference().isBlank()) {
+			return "MISSING_BANK_REFERENCE";
+		}
+		if (entry.type() == null || entry.type().isBlank()) {
+			return "MISSING_TYPE";
+		}
+		if (entry.amount() == null || entry.amount().currency() == null) {
+			return "MISSING_AMOUNT";
+		}
+		if (entry.transactionId() == null) {
+			return "MISSING_TRANSACTION_ID";
+		}
+		return null;
+	}
+
+	private static String statementMalformedId(BankStatementEntry entry, int index) {
+		if (entry != null && entry.bankReference() != null && !entry.bankReference().isBlank()) {
+			return entry.bankReference();
+		}
+		if (entry != null && entry.transactionId() != null) {
+			return entry.transactionId().toString();
+		}
+		return "INDEX:" + index;
+	}
+
+	private static Map<String, Object> malformedStatementDetails(LocalDate date, int index, BankStatementEntry entry,
+			String reason) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "MALFORMED_STATEMENT");
+		details.put("date", date.toString());
+		details.put("index", index);
+		details.put("reason", reason);
+		if (entry != null) {
+			details.put("bankReference", entry.bankReference() != null ? entry.bankReference() : "");
+			details.put("bankType", entry.type() != null ? entry.type() : "");
+			details.put("bankStatus", entry.status() != null ? entry.status() : "");
+			details.put("transactionId", entry.transactionId() != null ? entry.transactionId().toString() : "");
+		}
+		return details;
+	}
+
+	private static Map<String, Object> missingBankRefDetails(LocalDate date, TransactionHistoryRow row) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "MISSING_BANK_REF");
+		details.put("date", date.toString());
+		details.put("transactionId", row.transactionId().toString());
+		details.put("systemType", row.txType());
+		details.put("systemAmount", row.amount());
+		details.put("systemCurrency", row.currency());
+		return details;
+	}
+
+	private static Map<String, Object> duplicateInSystemDetails(LocalDate date, String ref,
+			TransactionHistoryRow first, TransactionHistoryRow duplicate) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "DUPLICATE_IN_SYSTEM");
+		details.put("date", date.toString());
+		details.put("bankReference", ref);
+		details.put("firstTransactionId", first.transactionId().toString());
+		details.put("duplicateTransactionId", duplicate.transactionId().toString());
+		return details;
+	}
+
+	private static boolean matchesStatementEntry(TransactionHistoryRow sys, BankStatementEntry bank) {
+		String expectedBankType = "DEPOSIT".equals(sys.txType()) ? "DEPOSIT" : "PAYOUT";
+		return sys.amount() == bank.amount().amount()
+				&& Objects.equals(sys.currency(), bank.amount().currency().name())
+				&& expectedBankType.equals(bank.type())
+				&& Objects.equals(sys.transactionId(), bank.transactionId());
+	}
+
+	private static Map<String, Object> statementMismatchDetails(LocalDate date, String ref,
+			TransactionHistoryRow sys, BankStatementEntry bank) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "AMOUNT_MISMATCH");
+		details.put("date", date.toString());
+		details.put("bankReference", ref);
+		details.put("systemAmount", sys.amount());
+		details.put("bankAmount", bank.amount().amount());
+		details.put("systemCurrency", sys.currency() != null ? sys.currency() : "");
+		details.put("bankCurrency", bank.amount().currency().name());
+		details.put("systemType", sys.txType());
+		details.put("bankType", bank.type());
+		details.put("systemTransactionId", sys.transactionId().toString());
+		details.put("bankTransactionId", bank.transactionId().toString());
+		return details;
+	}
+
+	private static boolean matchesPendingDeposit(TransactionHistoryRow pending, BankTransaction tx) {
+		return "DEPOSIT".equals(tx.type())
+				&& Objects.equals(pending.transactionId(), tx.transactionId())
+				&& tx.amount() != null
+				&& tx.amount().amount() == pending.amount()
+				&& tx.amount().currency() != null
+				&& Objects.equals(pending.currency(), tx.amount().currency().name());
+	}
+
+	private static Map<String, Object> pendingDepositMismatchDetails(TransactionHistoryRow pending, String ref,
+			BankTransaction tx) {
+		Map<String, Object> details = new LinkedHashMap<>();
+		details.put("kind", "PENDING_DEPOSIT_MISMATCH");
+		details.put("depositId", pending.transactionId().toString());
+		details.put("walletId", pending.walletId().toString());
+		details.put("bankReference", ref != null ? ref : "");
+		details.put("systemAmount", pending.amount());
+		details.put("systemCurrency", pending.currency() != null ? pending.currency() : "");
+		details.put("bankType", tx.type() != null ? tx.type() : "");
+		details.put("bankStatus", tx.status() != null ? tx.status() : "");
+		details.put("bankAmount", tx.amount() != null ? tx.amount().amount() : -1L);
+		details.put("bankCurrency", (tx.amount() != null && tx.amount().currency() != null)
+				? tx.amount().currency().name()
+				: "");
+		details.put("bankTransactionId", tx.transactionId() != null ? tx.transactionId().toString() : "");
+		return details;
 	}
 
 	private Optional<BankTransaction> safeFindPayout(UUID withdrawalId) {
