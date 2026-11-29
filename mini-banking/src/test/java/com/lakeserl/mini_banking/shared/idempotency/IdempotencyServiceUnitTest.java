@@ -16,6 +16,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.transaction.support.TransactionCallback;
@@ -63,12 +64,11 @@ class IdempotencyServiceUnitTest {
 	}
 
 	@Test
-	void beginReclaimsStaleLeasesInsertsWithUuidLeaseTokenAndFencesCompleteMarkPendingAndRelease() {
+	void beginInsertsWithUuidLeaseTokenAndFencesCompleteMarkPendingAndRelease() {
 		UUID userId = UUID.randomUUID();
 		String key = "idem-stale";
 		String hash = IdempotencyService.sha256("POST", "/api/transfers", "{}".getBytes());
 
-		when(jdbc.update(anyString(), eq(userId), eq(key), eq(120.0d))).thenReturn(1);
 		when(jdbc.update(anyString(), eq(userId), eq(key), eq(hash), any(UUID.class))).thenReturn(1);
 
 		Decision decision = service.begin(userId, key, hash);
@@ -77,14 +77,11 @@ class IdempotencyServiceUnitTest {
 		UUID leaseToken = ((Decision.Acquired) decision).leaseToken();
 		assertThat(leaseToken).isNotNull();
 
-		ArgumentCaptor<String> cleanupSqls = ArgumentCaptor.forClass(String.class);
-		verify(jdbc, times(2)).update(cleanupSqls.capture(), eq(userId), eq(key), eq(120.0d));
-		assertThat(cleanupSqls.getAllValues().get(0))
-				.contains("DELETE FROM idempotency_keys")
-				.contains("status = 'IN_PROGRESS'");
-		assertThat(cleanupSqls.getAllValues().get(1))
-				.contains("SET status = 'PENDING', lease_token = NULL")
-				.contains("status = 'RETRYING'");
+		ArgumentCaptor<String> insertSql = ArgumentCaptor.forClass(String.class);
+		verify(jdbc).update(insertSql.capture(), eq(userId), eq(key), eq(hash), eq(leaseToken));
+		assertThat(insertSql.getValue())
+				.contains("INSERT INTO idempotency_keys")
+				.contains("ON CONFLICT (user_id, idempotency_key) DO NOTHING");
 
 		service.markPending(userId, key, leaseToken);
 		ArgumentCaptor<String> pendingSql = ArgumentCaptor.forClass(String.class);
@@ -115,16 +112,21 @@ class IdempotencyServiceUnitTest {
 
 	@Test
 	@SuppressWarnings("unchecked")
-	void beginReturnsInProgressInsteadOfThrowingWhenFallbackQueryFindsEmptyListDueToConcurrentDelete() {
+	void beginRetriesThreeTimesUsingSelectForUpdateAndThrowsConcurrencyFailureWhenRowVanishesConcurrently() {
 		UUID userId = UUID.randomUUID();
 		String key = "idem-race-delete";
 		String hash = IdempotencyService.sha256("POST", "/api/wallets/1/deposit", "{}".getBytes());
 
-		when(jdbc.update(anyString(), any(), any(), any())).thenReturn(0);
-		when(jdbc.update(anyString(), any(), any(), any(), any())).thenReturn(0);
-		when(jdbc.query(anyString(), any(RowMapper.class), eq(userId), eq(key))).thenReturn(List.of());
+		when(jdbc.update(anyString(), eq(userId), eq(key), eq(hash), any(UUID.class))).thenReturn(0);
+		when(jdbc.query(anyString(), any(RowMapper.class), eq(120.0d), eq(userId), eq(key))).thenReturn(List.of());
 
-		assertThat(service.begin(userId, key, hash)).isEqualTo(new Decision.InProgress());
+		assertThatThrownBy(() -> service.begin(userId, key, hash))
+				.isInstanceOf(ConcurrencyFailureException.class);
+
+		ArgumentCaptor<String> lockSql = ArgumentCaptor.forClass(String.class);
+		verify(jdbc, times(IdempotencyService.MAX_BEGIN_ATTEMPTS))
+				.query(lockSql.capture(), any(RowMapper.class), eq(120.0d), eq(userId), eq(key));
+		assertThat(lockSql.getValue()).contains("FOR UPDATE");
 	}
 
 	@Test

@@ -8,7 +8,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 /** Starts one PostgreSQL container for the whole test run and points the datasource at it. */
 public class PostgresContainerInitializer implements ApplicationContextInitializer<ConfigurableApplicationContext> {
 
-	private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16-alpine");
+	private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16-alpine")
+			.withCommand("postgres", "-c", "max_connections=300");
 
 	static {
 		POSTGRES.start(); // stopped by Testcontainers' Ryuk when the JVM exits
