@@ -124,27 +124,6 @@ class IdempotencyFilterBehaviorTest {
 	}
 
 	@Test
-	void transfer202StillCompletesRatherThanMarkingPending() throws Exception {
-		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/transfers");
-		request.addHeader(IdempotencyFilter.HEADER, "tx-202-key");
-		request.setContent("{\"amount\":100000}".getBytes(StandardCharsets.UTF_8));
-		MockHttpServletResponse response = new MockHttpServletResponse();
-
-		UUID leaseToken = UUID.randomUUID();
-		when(idempotencyService.begin(any(), anyString(), anyString())).thenReturn(new Decision.Acquired(leaseToken));
-		FilterChain chain = (req, res) -> {
-			((MockHttpServletResponse) ((HttpServletResponseWrapper) res).getResponse()).setStatus(202);
-			res.getOutputStream().write("{\"status\":\"DEBITED\"}".getBytes(StandardCharsets.UTF_8));
-		};
-
-		filter.doFilter(request, response, chain);
-
-		assertThat(response.getStatus()).isEqualTo(202);
-		verify(idempotencyService).complete(userId, "tx-202-key", leaseToken, 202, "{\"status\":\"DEBITED\"}");
-		verify(idempotencyService, never()).markPending(any(), anyString(), any());
-	}
-
-	@Test
 	void percentEncodedDeposit202MarksPendingAndHashesCanonicalPath() throws Exception {
 		UUID walletId = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
 		byte[] body = "{\"amount\":100000}".getBytes(StandardCharsets.UTF_8);
@@ -318,5 +297,30 @@ class IdempotencyFilterBehaviorTest {
 		assertThat(response.getContentAsString())
 				.isEqualTo("{\"error\":\"SERVICE_UNAVAILABLE\",\"message\":\"Temporary concurrency conflict; please retry\"}");
 		verify(chain, never()).doFilter(any(), any());
+	}
+
+	@Test
+	void transferAndRefund202MarksPendingInsteadOfCompleted() throws Exception {
+		UUID transferId = UUID.randomUUID();
+		for (String path : new String[] { "/api/transfers", "/api/transfers/" + transferId + "/refund" }) {
+			MockHttpServletRequest request = new MockHttpServletRequest("POST", path);
+			String key = "pending-" + UUID.randomUUID();
+			request.addHeader(IdempotencyFilter.HEADER, key);
+			request.setContent("{\"amount\":100000}".getBytes(StandardCharsets.UTF_8));
+			MockHttpServletResponse response = new MockHttpServletResponse();
+
+			UUID leaseToken = UUID.randomUUID();
+			when(idempotencyService.begin(eq(userId), eq(key), anyString())).thenReturn(new Decision.Acquired(leaseToken));
+			FilterChain chain = (req, res) -> {
+				((MockHttpServletResponse) ((HttpServletResponseWrapper) res).getResponse()).setStatus(202);
+				res.getOutputStream().write("{\"status\":\"DEBITED\"}".getBytes(StandardCharsets.UTF_8));
+			};
+
+			filter.doFilter(request, response, chain);
+
+			assertThat(response.getStatus()).isEqualTo(202);
+			verify(idempotencyService).markPending(userId, key, leaseToken);
+			verify(idempotencyService, never()).complete(eq(userId), eq(key), any(), anyInt(), anyString());
+		}
 	}
 }

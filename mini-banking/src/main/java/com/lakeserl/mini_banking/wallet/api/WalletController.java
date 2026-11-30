@@ -10,6 +10,8 @@ import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
@@ -43,6 +45,7 @@ import com.lakeserl.mini_banking.withdrawal.domain.WithdrawalStatus;
 @RequestMapping("/api/wallets")
 public class WalletController {
 
+	private static final Logger log = LoggerFactory.getLogger(WalletController.class);
 	private static final UUID DEPOSIT_KEY_NAMESPACE = UUID.fromString("c3a1f7b2-8d40-4e95-b102-6f4a8e9c3d21");
 	private static final UUID WITHDRAWAL_KEY_NAMESPACE = UUID.fromString("7e4c9a1d-3b52-4f86-9c21-5a8b7d6e4f32");
 
@@ -61,7 +64,10 @@ public class WalletController {
 	public record DepositResponse(UUID depositId, UUID walletId, DepositStatus status) {
 	}
 
-	public record WithdrawRequest(@Positive long amount, @NotNull Currency currency, @NotBlank String bankAccount) {
+	public record WithdrawRequest(
+			@Positive long amount,
+			@NotNull Currency currency,
+			@NotBlank @Size(min = 4, max = 64) @Pattern(regexp = "^[A-Za-z0-9._\\- ]*$", message = "must contain only ASCII letters, digits, spaces, '.', '_', or '-'") String bankAccount) {
 		@Override
 		public String toString() {
 			String masked = (bankAccount == null || bankAccount.isBlank())
@@ -74,7 +80,7 @@ public class WalletController {
 	public record WithdrawResponse(UUID withdrawalId, UUID walletId, WithdrawalStatus status) {
 	}
 
-	public record LockWalletRequest(@NotBlank String reason) {
+	public record LockWalletRequest(@NotBlank @Size(max = 500) String reason) {
 	}
 
 	public record LockWalletResponse(UUID walletId, WalletStatus status) {
@@ -145,9 +151,13 @@ public class WalletController {
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
 		UUID userId = requireUserId(jwt);
-		requireOwner(id, userId, true, authentication);
+		Wallet wallet = requireOwner(id, userId, true, authentication);
 
 		walletCommandHandler.lockWallet(id, request.reason());
+		if (!wallet.ownerId().equals(userId)) {
+			log.info("ADMIN_AUDIT action=LOCK_WALLET adminId={} walletId={} ownerId={}",
+					userId, id, wallet.ownerId());
+		}
 		return ResponseEntity.ok(new LockWalletResponse(id, WalletStatus.LOCKED));
 	}
 

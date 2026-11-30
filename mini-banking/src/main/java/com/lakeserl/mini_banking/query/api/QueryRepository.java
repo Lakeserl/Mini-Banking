@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -167,6 +168,19 @@ public class QueryRepository {
 			ORDER BY updated_at ASC, id ASC
 			""";
 
+	private static final String SELECT_CONFIRMED_BANK_TX_BY_REFS_SQL = """
+			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
+			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
+			       failure_reason, occurred_at, updated_at
+			FROM transaction_history
+			WHERE tx_type IN ('DEPOSIT', 'WITHDRAWAL')
+			  AND status = 'CONFIRMED'
+			  AND bank_reference = ANY(?)
+			ORDER BY updated_at ASC, id ASC
+			""";
+
+	public static final int DEFAULT_SWEEP_BATCH_SIZE = 500;
+
 	private static final String SELECT_STALE_PENDING_DEPOSITS_SQL = """
 			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
 			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
@@ -176,6 +190,7 @@ public class QueryRepository {
 			  AND status = 'PENDING'
 			  AND occurred_at <= ?
 			ORDER BY occurred_at ASC, id ASC
+			LIMIT ?
 			""";
 
 	private static final String SELECT_STALE_PENDING_WITHDRAWALS_SQL = """
@@ -187,6 +202,7 @@ public class QueryRepository {
 			  AND status = 'PENDING'
 			  AND occurred_at <= ?
 			ORDER BY occurred_at ASC, id ASC
+			LIMIT ?
 			""";
 
 	private static final String SELECT_FAILED_WITHDRAWALS_BETWEEN_SQL = """
@@ -198,6 +214,7 @@ public class QueryRepository {
 			  AND status = 'FAILED'
 			  AND updated_at >= ? AND updated_at < ?
 			ORDER BY updated_at ASC, id ASC
+			LIMIT ?
 			""";
 
 	private static final RowMapper<WalletBalanceRow> BALANCE_MAPPER = (rs, i) -> new WalletBalanceRow(
@@ -346,23 +363,72 @@ public class QueryRepository {
 		return jdbc.query(SELECT_CONFIRMED_BANK_TX_BY_REF_SQL, TX_MAPPER, bankReference);
 	}
 
+	public Map<String, List<TransactionHistoryRow>> findConfirmedBankTxByReferences(Collection<String> bankReferences) {
+		if (bankReferences == null || bankReferences.isEmpty()) {
+			return Map.of();
+		}
+		String[] refArray = bankReferences.stream()
+				.filter(ref -> ref != null && !ref.isBlank())
+				.distinct()
+				.toArray(String[]::new);
+		if (refArray.length == 0) {
+			return Map.of();
+		}
+		List<TransactionHistoryRow> rows = jdbc.query(conn -> {
+			var ps = conn.prepareStatement(SELECT_CONFIRMED_BANK_TX_BY_REFS_SQL);
+			Array sqlArray = conn.createArrayOf("text", refArray);
+			ps.setArray(1, sqlArray);
+			return ps;
+		}, TX_MAPPER);
+		Map<String, List<TransactionHistoryRow>> grouped = new LinkedHashMap<>();
+		for (TransactionHistoryRow row : rows) {
+			if (row.bankReference() != null) {
+				grouped.computeIfAbsent(row.bankReference(), k -> new ArrayList<>()).add(row);
+			}
+		}
+		return grouped;
+	}
+
 	public List<TransactionHistoryRow> findStalePendingDeposits(Instant olderThan) {
+		return findStalePendingDeposits(olderThan, DEFAULT_SWEEP_BATCH_SIZE);
+	}
+
+	public List<TransactionHistoryRow> findStalePendingDeposits(Instant olderThan, int limit) {
 		Objects.requireNonNull(olderThan, "olderThan");
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
 		return jdbc.query(SELECT_STALE_PENDING_DEPOSITS_SQL, TX_MAPPER,
-				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC));
+				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC), limit);
 	}
 
 	public List<TransactionHistoryRow> findStalePendingWithdrawals(Instant olderThan) {
+		return findStalePendingWithdrawals(olderThan, DEFAULT_SWEEP_BATCH_SIZE);
+	}
+
+	public List<TransactionHistoryRow> findStalePendingWithdrawals(Instant olderThan, int limit) {
 		Objects.requireNonNull(olderThan, "olderThan");
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
 		return jdbc.query(SELECT_STALE_PENDING_WITHDRAWALS_SQL, TX_MAPPER,
-				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC));
+				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC), limit);
 	}
 
 	public List<TransactionHistoryRow> findFailedWithdrawalsBetween(Instant fromInclusive, Instant toExclusive) {
+		return findFailedWithdrawalsBetween(fromInclusive, toExclusive, DEFAULT_SWEEP_BATCH_SIZE);
+	}
+
+	public List<TransactionHistoryRow> findFailedWithdrawalsBetween(Instant fromInclusive, Instant toExclusive,
+			int limit) {
 		Objects.requireNonNull(fromInclusive, "fromInclusive");
 		Objects.requireNonNull(toExclusive, "toExclusive");
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
 		return jdbc.query(SELECT_FAILED_WITHDRAWALS_BETWEEN_SQL, TX_MAPPER,
 				OffsetDateTime.ofInstant(fromInclusive, ZoneOffset.UTC),
-				OffsetDateTime.ofInstant(toExclusive, ZoneOffset.UTC));
+				OffsetDateTime.ofInstant(toExclusive, ZoneOffset.UTC),
+				limit);
 	}
 }

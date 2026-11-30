@@ -197,6 +197,21 @@ class ProjectionRebuildServiceUnitTest {
 		verify(container).start();
 		verify(jdbc, never()).update(anyString());
 		verify(eventStore, never()).loadBatch(anyLong(), anyInt());
+		assertThat(service.lastCompletedAt()).isEmpty();
+	}
+
+	@Test
+	void failedRebuildDoesNotAdvanceLastCompletedAt() {
+		when(eventStore.loadBatch(0L, 2)).thenThrow(new RuntimeException("event store failure"));
+
+		assertThatThrownBy(() -> service.rebuildAll())
+				.isInstanceOf(RuntimeException.class)
+				.hasMessage("event store failure");
+
+		assertThat(service.isRunning()).isFalse();
+		assertThat(service.lastCompletedAt()).isEmpty();
+		verify(container).stop();
+		verify(container).start();
 	}
 
 	@Test

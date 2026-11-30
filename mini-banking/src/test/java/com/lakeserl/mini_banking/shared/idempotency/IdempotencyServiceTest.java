@@ -240,4 +240,28 @@ class IdempotencyServiceTest {
 			pool.shutdownNow();
 		}
 	}
+
+	@Test
+	void staleInProgressLeaseRejectsDifferentRequestHashAndAllowsSameHashReclaim() {
+		UUID userId = UUID.randomUUID();
+		String key = "stale-hash-guard-" + UUID.randomUUID();
+		String hashA = IdempotencyService.sha256("POST", "/api/transfers", "{\"amount\":100000}".getBytes());
+		String hashB = IdempotencyService.sha256("POST", "/api/transfers", "{\"amount\":999000}".getBytes());
+
+		UUID token1 = ((Decision.Acquired) service.begin(userId, key, hashA)).leaseToken();
+		jdbc.update(
+				"UPDATE idempotency_keys SET created_at = now() - interval '5 minutes' WHERE user_id = ? AND idempotency_key = ?",
+				userId, key);
+
+		assertThat(service.begin(userId, key, hashB)).isInstanceOf(Decision.HashMismatch.class);
+
+		String storedHash = jdbc.queryForObject(
+				"SELECT request_hash FROM idempotency_keys WHERE user_id = ? AND idempotency_key = ?",
+				String.class, userId, key);
+		assertThat(storedHash).isEqualTo(hashA);
+
+		Decision reclaimed = service.begin(userId, key, hashA);
+		assertThat(reclaimed).isInstanceOf(Decision.Acquired.class);
+		assertThat(((Decision.Acquired) reclaimed).leaseToken()).isNotEqualTo(token1);
+	}
 }

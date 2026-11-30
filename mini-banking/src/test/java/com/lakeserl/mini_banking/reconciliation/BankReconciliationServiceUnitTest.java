@@ -17,6 +17,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -62,7 +63,7 @@ class BankReconciliationServiceUnitTest {
 		when(queryRepository.findStalePendingDeposits(any())).thenReturn(List.of());
 		when(queryRepository.findStalePendingWithdrawals(any())).thenReturn(List.of());
 		when(queryRepository.findFailedWithdrawalsBetween(any(), any())).thenReturn(List.of());
-		when(queryRepository.findConfirmedBankTxByReference(anyString())).thenReturn(List.of());
+		when(queryRepository.findConfirmedBankTxByReferences(any())).thenReturn(Map.of());
 		when(mockBankGateway.findTransaction(anyString())).thenReturn(Optional.empty());
 		when(mockBankGateway.findPayout(any())).thenReturn(Optional.empty());
 		service = new BankReconciliationService(mockBankGateway, queryRepository, depositCommandHandler,
@@ -562,10 +563,14 @@ class BankReconciliationServiceUnitTest {
 						txRow(xdaySysFarTxId, walletId, "WITHDRAWAL", 400_000L, "CONFIRMED", "XDAY-SYS-FAR", earlyNextDay),
 						txRow(xdaySysBadAmtTxId, walletId, "WITHDRAWAL", 500_000L, "CONFIRMED", "XDAY-SYS-BADAMT", earlyNextDay)));
 
-		when(queryRepository.findConfirmedBankTxByReference("XDAY-BANK-OK"))
-				.thenReturn(List.of(txRow(xdayBankTxId, walletId, "WITHDRAWAL", 100_000L, "CONFIRMED", "XDAY-BANK-OK", earlyNextDay)));
-		when(queryRepository.findConfirmedBankTxByReference("XDAY-BANK-FAR"))
-				.thenReturn(List.of(txRow(xdayBankFarTxId, walletId, "WITHDRAWAL", 200_000L, "CONFIRMED", "XDAY-BANK-FAR", fiveDaysLater)));
+		when(queryRepository.findConfirmedBankTxByReferences(List.of("XDAY-BANK-OK", "XDAY-BANK-FAR")))
+				.thenReturn(Map.of(
+						"XDAY-BANK-OK",
+						List.of(txRow(xdayBankTxId, walletId, "WITHDRAWAL", 100_000L, "CONFIRMED", "XDAY-BANK-OK",
+								earlyNextDay)),
+						"XDAY-BANK-FAR",
+						List.of(txRow(xdayBankFarTxId, walletId, "WITHDRAWAL", 200_000L, "CONFIRMED", "XDAY-BANK-FAR",
+								fiveDaysLater))));
 
 		when(mockBankGateway.findTransaction("XDAY-SYS-OK")).thenReturn(Optional.of(
 				new BankTransaction("XDAY-SYS-OK", "PAYOUT", xdaySysTxId, Money.vnd(300_000), "SUCCESS", null, latePrevDay)));

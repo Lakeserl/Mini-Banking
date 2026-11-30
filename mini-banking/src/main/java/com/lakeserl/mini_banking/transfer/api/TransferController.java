@@ -7,6 +7,8 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
@@ -39,6 +41,7 @@ import com.lakeserl.mini_banking.wallet.infrastructure.WalletRepository;
 @RequestMapping("/api/transfers")
 public class TransferController {
 
+	private static final Logger log = LoggerFactory.getLogger(TransferController.class);
 	private static final UUID TRANSFER_KEY_NAMESPACE = UUID.fromString("2b8e5c4a-9f13-4d72-8a61-3e7c9f4b2d15");
 	private static final UUID REFUND_KEY_NAMESPACE = UUID.fromString("6c1d9e3b-5a84-4f29-b703-8d2f4a6c9e51");
 
@@ -125,6 +128,10 @@ public class TransferController {
 		UUID refundTransferId = DeterministicIds.v5(REFUND_KEY_NAMESPACE,
 				userId + "|" + id + "|" + idempotencyKey);
 		Transfer refundTransfer = orchestrator.refund(refundTransferId, id);
+		if (isAdmin(authentication)) {
+			log.info("ADMIN_AUDIT action=REFUND_TRANSFER adminId={} transferId={} refundTransferId={}",
+					userId, id, refundTransferId);
+		}
 		HttpStatus httpStatus = refundTransfer.status().isTerminal() ? HttpStatus.OK : HttpStatus.ACCEPTED;
 		return ResponseEntity.status(httpStatus).body(TransferResponse.from(refundTransfer));
 	}
@@ -138,6 +145,9 @@ public class TransferController {
 		Transfer transfer = orchestrator.findTransfer(id)
 				.orElseThrow(() -> new TransferNotFoundException(id));
 		requireParticipantOrAdmin(transfer, userId, authentication);
+		if (isAdmin(authentication)) {
+			log.info("ADMIN_AUDIT action=READ_TRANSFER adminId={} transferId={}", userId, id);
+		}
 		return ResponseEntity.ok(TransferStatusResponse.from(transfer));
 	}
 

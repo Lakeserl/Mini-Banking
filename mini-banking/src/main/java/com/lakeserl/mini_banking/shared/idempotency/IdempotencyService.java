@@ -122,7 +122,7 @@ public class IdempotencyService {
 				}
 
 				ExistingKeyRow existing = rows.getFirst();
-				if (existing.expired() || ("IN_PROGRESS".equals(existing.status()) && existing.leaseStale())) {
+				if (existing.expired()) {
 					jdbc.update("""
 							UPDATE idempotency_keys
 							SET request_hash = ?, status = 'IN_PROGRESS', response_payload = NULL,
@@ -139,6 +139,15 @@ public class IdempotencyService {
 				if ("COMPLETED".equals(existing.status()) && existing.responsePayload() != null) {
 					StoredResponse stored = mapper.readValue(existing.responsePayload(), StoredResponse.class);
 					return new Decision.Completed(stored.status(), stored.body());
+				}
+
+				if ("IN_PROGRESS".equals(existing.status()) && existing.leaseStale()) {
+					jdbc.update("""
+							UPDATE idempotency_keys
+							SET lease_token = ?, created_at = now()
+							WHERE user_id = ? AND idempotency_key = ?
+							""", leaseToken, userId, idempotencyKey);
+					return new Decision.Acquired(leaseToken);
 				}
 
 				if ("PENDING".equals(existing.status()) || ("RETRYING".equals(existing.status()) && existing.leaseStale())) {

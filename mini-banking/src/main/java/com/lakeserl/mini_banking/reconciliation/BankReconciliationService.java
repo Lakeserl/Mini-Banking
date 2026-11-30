@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -267,12 +268,22 @@ public class BankReconciliationService {
 			systemByRef.put(ref, row);
 		}
 
+		List<String> unmatchedBankRefs = new ArrayList<>();
+		for (String ref : bankByRef.keySet()) {
+			if (!systemByRef.containsKey(ref)) {
+				unmatchedBankRefs.add(ref);
+			}
+		}
+		Map<String, List<TransactionHistoryRow>> crossDaySystemByRef = unmatchedBankRefs.isEmpty()
+				? Map.of()
+				: queryRepository.findConfirmedBankTxByReferences(unmatchedBankRefs);
+
 		for (Map.Entry<String, BankStatementEntry> e : bankByRef.entrySet()) {
 			String ref = e.getKey();
 			BankStatementEntry bank = e.getValue();
 			TransactionHistoryRow sys = systemByRef.get(ref);
 			if (sys == null) {
-				if (isCrossDayMatchedInSystem(date, ref, bank)) {
+				if (isCrossDayMatchedInSystem(date, ref, bank, crossDaySystemByRef.getOrDefault(ref, List.of()))) {
 					continue;
 				}
 				if (openIssue("BANK_MISMATCH:EXTRA_IN_BANK:" + date + ":" + ref,
@@ -604,8 +615,8 @@ public class BankReconciliationService {
 		return details;
 	}
 
-	private boolean isCrossDayMatchedInSystem(LocalDate statementDate, String bankReference, BankStatementEntry bank) {
-		List<TransactionHistoryRow> matches = queryRepository.findConfirmedBankTxByReference(bankReference);
+	private boolean isCrossDayMatchedInSystem(LocalDate statementDate, String bankReference, BankStatementEntry bank,
+			List<TransactionHistoryRow> matches) {
 		if (matches.size() != 1) {
 			return false;
 		}

@@ -2,12 +2,23 @@ package com.lakeserl.mini_banking.shared.api;
 
 import java.util.stream.Collectors;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
+import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import com.lakeserl.mini_banking.deposit.domain.exceptions.DuplicateBankReferenceException;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService.RebuildInProgressException;
@@ -28,6 +39,8 @@ import com.lakeserl.mini_banking.wallet.domain.exceptions.WalletNotFoundExceptio
 
 @RestControllerAdvice
 public class ApiExceptionHandler {
+
+	private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
 
 	public record ErrorResponse(String error, String message) {
 	}
@@ -135,5 +148,66 @@ public class ApiExceptionHandler {
 	ResponseEntity<ErrorResponse> handleAccessDenied(AccessDeniedException ex) {
 		return ResponseEntity.status(HttpStatus.FORBIDDEN)
 				.body(new ErrorResponse("FORBIDDEN", ex.getMessage()));
+	}
+
+	@ExceptionHandler(HttpMessageNotReadableException.class)
+	ResponseEntity<ErrorResponse> handleUnreadableBody(HttpMessageNotReadableException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("INVALID_REQUEST", "Malformed request body"));
+	}
+
+	@ExceptionHandler(MethodArgumentTypeMismatchException.class)
+	ResponseEntity<ErrorResponse> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("INVALID_REQUEST", "Invalid value for parameter '" + ex.getName() + "'"));
+	}
+
+	@ExceptionHandler(MissingServletRequestParameterException.class)
+	ResponseEntity<ErrorResponse> handleMissingParam(MissingServletRequestParameterException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("INVALID_REQUEST",
+						"Missing required parameter '" + ex.getParameterName() + "'"));
+	}
+
+	@ExceptionHandler(MissingRequestHeaderException.class)
+	ResponseEntity<ErrorResponse> handleMissingHeader(MissingRequestHeaderException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("INVALID_REQUEST",
+						"Missing required header '" + ex.getHeaderName() + "'"));
+	}
+
+	@ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+	ResponseEntity<ErrorResponse> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
+		return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
+				.body(new ErrorResponse("METHOD_NOT_ALLOWED", "HTTP method not supported"));
+	}
+
+	@ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+	ResponseEntity<ErrorResponse> handleMediaTypeNotSupported(HttpMediaTypeNotSupportedException ex) {
+		return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
+				.body(new ErrorResponse("UNSUPPORTED_MEDIA_TYPE", "Unsupported media type"));
+	}
+
+	@ExceptionHandler(NoResourceFoundException.class)
+	ResponseEntity<ErrorResponse> handleNoResource(NoResourceFoundException ex) {
+		return ResponseEntity.status(HttpStatus.NOT_FOUND)
+				.body(new ErrorResponse("NOT_FOUND", "Resource not found"));
+	}
+
+	@ExceptionHandler(ResponseStatusException.class)
+	ResponseEntity<ErrorResponse> handleResponseStatus(ResponseStatusException ex) {
+		HttpStatusCode statusCode = ex.getStatusCode();
+		HttpStatus resolved = HttpStatus.resolve(statusCode.value());
+		String code = resolved != null ? resolved.name() : "HTTP_" + statusCode.value();
+		String message = ex.getReason() != null ? ex.getReason() : "Request failed";
+		return ResponseEntity.status(statusCode)
+				.body(new ErrorResponse(code, message));
+	}
+
+	@ExceptionHandler(Exception.class)
+	ResponseEntity<ErrorResponse> handleUnexpected(Exception ex) {
+		log.error("Unhandled API exception", ex);
+		return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+				.body(new ErrorResponse("INTERNAL_ERROR", "An unexpected error occurred"));
 	}
 }

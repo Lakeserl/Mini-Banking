@@ -460,20 +460,65 @@ public class InternalReconciliationService {
 		return details;
 	}
 
+	private record ClearingAuditSnapshot(
+			Set<UUID> staleIds,
+			Map<UUID, String> openKeyByTxId,
+			Map<UUID, Long> ledgerNetByTx,
+			Map<UUID, TransferSagaSummary> sagaByTx) {
+	}
+
 	private int reconcileClearingTransactions(Instant checkedAt) {
-		int opened = 0;
 		Instant cutoff = checkedAt.minusSeconds(clearingGraceSeconds);
+		ClearingAuditSnapshot snapshot = executeInReadOnlyRepeatableRead(() -> readClearingAuditSnapshot(cutoff));
+
+		if (snapshot.staleIds().isEmpty() && snapshot.openKeyByTxId().isEmpty()) {
+			return 0;
+		}
+
+		int opened = 0;
+		for (UUID txId : snapshot.staleIds()) {
+			long actualNet = snapshot.ledgerNetByTx().getOrDefault(txId, 0L);
+			TransferSagaSummary saga = snapshot.sagaByTx().get(txId);
+			long expectedNet = expectedClearingAmount(saga);
+			if (actualNet != expectedNet) {
+				String sagaStatus = (saga != null) ? saga.status().name() : "MISSING";
+				if (openIssue(ReconciliationIssueType.CLEARING_NON_ZERO, CLEARING_TX_KEY_PREFIX + txId,
+						Map.of("transactionId", txId.toString(),
+								"clearingBalance", actualNet,
+								"expectedInFlightClearing", expectedNet,
+								"sagaStatus", sagaStatus),
+						checkedAt)) {
+					opened++;
+				}
+			}
+		}
+
+		// Auto-resolve OPEN per-tx clearing issues ONLY when explicitly verified clean right now.
+		for (Map.Entry<UUID, String> entry : snapshot.openKeyByTxId().entrySet()) {
+			UUID txId = entry.getKey();
+			long actualNet = snapshot.ledgerNetByTx().getOrDefault(txId, 0L);
+			long expectedNet = expectedClearingAmount(snapshot.sagaByTx().get(txId));
+			if (actualNet == expectedNet) {
+				issueRepository.resolveOpenByDedupeKey(entry.getValue(), BankReconciliationService.AUTO_RESOLVED_BY,
+						"Auto-resolved: clearing balance reconciled", checkedAt);
+			}
+		}
+		return opened;
+	}
+
+	private ClearingAuditSnapshot readClearingAuditSnapshot(Instant cutoff) {
 		List<ClearingTxNet> staleLedger = ledgerQuery.findStaleNonZeroClearingTransactions(CLEARING_ACCOUNT, cutoff);
 		List<InFlightClearingSaga> staleSagas = sagaStateStore.findStaleInFlightClearingSagas(cutoff);
 
-		Set<UUID> candidateIds = new LinkedHashSet<>();
+		Set<UUID> staleIds = new LinkedHashSet<>();
 		for (ClearingTxNet row : staleLedger) {
-			candidateIds.add(row.transactionId());
+			staleIds.add(row.transactionId());
 		}
 		for (InFlightClearingSaga saga : staleSagas) {
-			candidateIds.add(saga.transferId());
+			staleIds.add(saga.transferId());
 		}
 
+		Set<UUID> candidateIds = new LinkedHashSet<>(staleIds);
 		List<String> openClearingKeys = issueRepository.findOpenDedupeKeysByType(ReconciliationIssueType.CLEARING_NON_ZERO);
 		Map<UUID, String> openKeyByTxId = new LinkedHashMap<>();
 		for (String key : openClearingKeys) {
@@ -490,49 +535,13 @@ public class InternalReconciliationService {
 		}
 
 		if (candidateIds.isEmpty()) {
-			return 0;
+			return new ClearingAuditSnapshot(Set.of(), Map.of(), Map.of(), Map.of());
 		}
 
 		Map<UUID, Long> ledgerNetByTx = ledgerQuery.accountNetCreditMinusDebitByTransactions(CLEARING_ACCOUNT,
 				candidateIds);
 		Map<UUID, TransferSagaSummary> sagaByTx = sagaStateStore.findByIds(candidateIds);
-
-		Set<UUID> staleIds = new LinkedHashSet<>();
-		for (ClearingTxNet row : staleLedger) {
-			staleIds.add(row.transactionId());
-		}
-		for (InFlightClearingSaga saga : staleSagas) {
-			staleIds.add(saga.transferId());
-		}
-
-		for (UUID txId : staleIds) {
-			long actualNet = ledgerNetByTx.getOrDefault(txId, 0L);
-			TransferSagaSummary saga = sagaByTx.get(txId);
-			long expectedNet = expectedClearingAmount(saga);
-			if (actualNet != expectedNet) {
-				String sagaStatus = (saga != null) ? saga.status().name() : "MISSING";
-				if (openIssue(ReconciliationIssueType.CLEARING_NON_ZERO, CLEARING_TX_KEY_PREFIX + txId,
-						Map.of("transactionId", txId.toString(),
-								"clearingBalance", actualNet,
-								"expectedInFlightClearing", expectedNet,
-								"sagaStatus", sagaStatus),
-						checkedAt)) {
-					opened++;
-				}
-			}
-		}
-
-		// Auto-resolve OPEN per-tx clearing issues ONLY when explicitly verified clean right now.
-		for (Map.Entry<UUID, String> entry : openKeyByTxId.entrySet()) {
-			UUID txId = entry.getKey();
-			long actualNet = ledgerNetByTx.getOrDefault(txId, 0L);
-			long expectedNet = expectedClearingAmount(sagaByTx.get(txId));
-			if (actualNet == expectedNet) {
-				issueRepository.resolveOpenByDedupeKey(entry.getValue(), BankReconciliationService.AUTO_RESOLVED_BY,
-						"Auto-resolved: clearing balance reconciled", checkedAt);
-			}
-		}
-		return opened;
+		return new ClearingAuditSnapshot(staleIds, openKeyByTxId, ledgerNetByTx, sagaByTx);
 	}
 
 	private static long expectedClearingAmount(TransferSagaSummary saga) {

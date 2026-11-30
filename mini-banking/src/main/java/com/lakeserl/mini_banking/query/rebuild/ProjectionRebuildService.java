@@ -161,12 +161,12 @@ public class ProjectionRebuildService {
 
 			long replayed = replayedObj != null ? replayedObj : 0L;
 			Instant completedAt = clock.instant();
+			lastCompletedAt.set(completedAt);
 			long durationMs = Math.max(0L, Duration.between(startedAt, completedAt).toMillis());
 			log.info("Projection rebuild completed: eventsReplayed={}, durationMs={}", replayed, durationMs);
 			return new RebuildResult(replayed, durationMs, completedAt);
 		} finally {
 			startListeners(stoppedContainers);
-			lastCompletedAt.set(clock.instant());
 			running.set(false);
 		}
 	}
