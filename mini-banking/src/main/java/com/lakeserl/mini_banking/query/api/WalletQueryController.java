@@ -8,6 +8,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
@@ -35,6 +37,7 @@ import com.lakeserl.mini_banking.wallet.domain.exceptions.WalletNotFoundExceptio
 @RequestMapping("/api")
 public class WalletQueryController {
 
+	private static final Logger log = LoggerFactory.getLogger(WalletQueryController.class);
 	public static final int DEFAULT_LIMIT = 20;
 	public static final int MAX_LIMIT = 100;
 	public static final long MAX_REPORT_DAYS = 90;
@@ -76,6 +79,10 @@ public class WalletQueryController {
 			Authentication authentication) {
 		UUID userId = requireUserId(jwt);
 		WalletBalanceRow row = requireAuthorizedWallet(id, userId, authentication);
+		if (isAdmin(authentication) && !row.ownerId().equals(userId)) {
+			log.info("ADMIN_AUDIT action=READ_WALLET_BALANCE adminId={} walletId={} ownerId={}",
+					userId, id, row.ownerId());
+		}
 		return toBalanceResponse(row);
 	}
 
@@ -87,7 +94,11 @@ public class WalletQueryController {
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
 		UUID userId = requireUserId(jwt);
-		requireAuthorizedWallet(id, userId, authentication);
+		WalletBalanceRow row = requireAuthorizedWallet(id, userId, authentication);
+		if (isAdmin(authentication) && !row.ownerId().equals(userId)) {
+			log.info("ADMIN_AUDIT action=READ_WALLET_TRANSACTIONS adminId={} walletId={} ownerId={}",
+					userId, id, row.ownerId());
+		}
 
 		if (limit < 1 || limit > MAX_LIMIT) {
 			throw new IllegalArgumentException("limit must be between 1 and " + MAX_LIMIT);

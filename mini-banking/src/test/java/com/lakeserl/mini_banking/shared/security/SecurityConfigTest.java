@@ -278,6 +278,8 @@ class SecurityConfigTest {
 		assertThat(prod.getProperty("spring.flyway.password")).isNull();
 		assertThat(prod.getProperty("spring.security.oauth2.resourceserver.jwt.issuer-uri"))
 				.isEqualTo("${PROD_JWT_ISSUER_URI}");
+		assertThat(prod.getProperty("spring.security.oauth2.resourceserver.jwt.audiences"))
+				.isEqualTo("${PROD_JWT_AUDIENCES}");
 		assertThat(prod.getProperty("spring.security.oauth2.resourceserver.jwt.jwk-set-uri")).isNull();
 		assertThat(prod.getProperty("security.dev-auth.enabled")).isEqualTo("false");
 	}

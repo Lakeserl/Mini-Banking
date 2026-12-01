@@ -187,6 +187,9 @@ public class ReconciliationIssueRepository {
 		return jdbc.query(SELECT_BY_STATUS_CURSOR_SQL, MAPPER, status.name(), ts, cursor.id(), fetchSize);
 	}
 
+	public static final int MAX_RESOLVED_BY_LENGTH = 255;
+	public static final int MAX_RESOLUTION_NOTES_LENGTH = 2000;
+
 	public ReconciliationIssue resolve(long id, String resolvedBy, String resolutionNotes, Instant resolvedAt) {
 		Objects.requireNonNull(resolvedBy, "resolvedBy");
 		Objects.requireNonNull(resolutionNotes, "resolutionNotes");
@@ -194,8 +197,15 @@ public class ReconciliationIssueRepository {
 		if (resolvedBy.isBlank()) {
 			throw new IllegalArgumentException("resolvedBy must not be blank");
 		}
+		if (resolvedBy.length() > MAX_RESOLVED_BY_LENGTH) {
+			throw new IllegalArgumentException("resolvedBy must be at most " + MAX_RESOLVED_BY_LENGTH + " characters");
+		}
 		if (resolutionNotes.isBlank()) {
 			throw new IllegalArgumentException("resolutionNotes must not be blank");
+		}
+		if (resolutionNotes.length() > MAX_RESOLUTION_NOTES_LENGTH) {
+			throw new IllegalArgumentException(
+					"resolutionNotes must be at most " + MAX_RESOLUTION_NOTES_LENGTH + " characters");
 		}
 		List<ReconciliationIssue> updated = jdbc.query(RESOLVE_SQL, MAPPER,
 				OffsetDateTime.ofInstant(resolvedAt, ZoneOffset.UTC), resolvedBy, resolutionNotes, id);

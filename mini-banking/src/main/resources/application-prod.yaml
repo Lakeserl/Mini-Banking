@@ -10,6 +10,7 @@ spring:
       resourceserver:
         jwt:
           issuer-uri: ${PROD_JWT_ISSUER_URI}
+          audiences: ${PROD_JWT_AUDIENCES}
 
 security:
   dev-auth:

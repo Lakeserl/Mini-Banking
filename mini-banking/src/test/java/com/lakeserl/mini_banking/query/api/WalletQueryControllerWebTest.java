@@ -17,7 +17,10 @@ import java.util.Optional;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -32,6 +35,7 @@ import com.lakeserl.mini_banking.shared.api.ApiExceptionHandler;
 import com.lakeserl.mini_banking.shared.idempotency.IdempotencyService;
 import com.lakeserl.mini_banking.shared.security.SecurityConfig;
 
+@ExtendWith(OutputCaptureExtension.class)
 @WebMvcTest(controllers = WalletQueryController.class)
 @Import({ SecurityConfig.class, ApiExceptionHandler.class })
 class WalletQueryControllerWebTest {
@@ -188,6 +192,35 @@ class WalletQueryControllerWebTest {
 								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.items.length()").value(1));
+	}
+
+	@Test
+	void adminReadingAnotherUsersWalletEmitsAuditLogWithoutBalances(CapturedOutput output) throws Exception {
+		UUID walletId = UUID.randomUUID();
+		UUID ownerId = UUID.randomUUID();
+		UUID adminId = UUID.randomUUID();
+		Instant t1 = Instant.parse("2026-11-21T09:00:00Z");
+
+		when(queryRepository.findBalance(walletId)).thenReturn(Optional.of(
+				new WalletBalanceRow(walletId, ownerId, "VND", 9_876_543L, "ACTIVE", 3L, t1)));
+		when(queryRepository.findTransactions(eq(walletId), isNull(), eq(21))).thenReturn(List.of());
+
+		mockMvc.perform(get("/api/wallets/{id}/balance", walletId)
+						.with(jwt().jwt(j -> j.subject(adminId.toString()))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+				.andExpect(status().isOk());
+
+		mockMvc.perform(get("/api/wallets/{id}/transactions", walletId)
+						.with(jwt().jwt(j -> j.subject(adminId.toString()))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+				.andExpect(status().isOk());
+
+		assertThat(output.getOut())
+				.contains("ADMIN_AUDIT action=READ_WALLET_BALANCE adminId=" + adminId
+						+ " walletId=" + walletId + " ownerId=" + ownerId)
+				.contains("ADMIN_AUDIT action=READ_WALLET_TRANSACTIONS adminId=" + adminId
+						+ " walletId=" + walletId + " ownerId=" + ownerId)
+				.doesNotContain("9876543");
 	}
 
 	@Test

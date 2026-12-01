@@ -8,6 +8,7 @@ import java.util.Objects;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,7 +41,8 @@ public class AdminReconciliationController {
 	private static final Logger log = LoggerFactory.getLogger(AdminReconciliationController.class);
 	private static final int MAX_LIMIT = 100;
 
-	public record ResolveIssueRequest(@NotBlank String resolutionNotes) {
+	public record ResolveIssueRequest(
+			@NotBlank @Size(max = ReconciliationIssueRepository.MAX_RESOLUTION_NOTES_LENGTH) String resolutionNotes) {
 	}
 
 	public record ReconciliationIssuePage(List<ReconciliationIssue> items, String nextCursor, boolean hasMore) {
@@ -114,6 +116,11 @@ public class AdminReconciliationController {
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
 		String actor = requireAdminActor(jwt, authentication);
+		if (actor.length() > ReconciliationIssueRepository.MAX_RESOLVED_BY_LENGTH) {
+			throw new IllegalArgumentException(
+					"resolvedBy must be at most " + ReconciliationIssueRepository.MAX_RESOLVED_BY_LENGTH
+							+ " characters");
+		}
 		Instant resolvedAt = clock.instant();
 		ReconciliationIssue resolved = issueRepository.resolve(id, actor, request.resolutionNotes().trim(), resolvedAt);
 		log.info("Admin audit: actor={} resolved reconciliation issue id={}", actor, id);

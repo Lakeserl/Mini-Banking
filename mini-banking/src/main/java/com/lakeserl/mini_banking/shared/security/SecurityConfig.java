@@ -16,6 +16,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 
 import jakarta.servlet.DispatcherType;
+import jakarta.servlet.http.HttpServletResponse;
 
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -26,6 +27,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
@@ -65,11 +67,18 @@ public class SecurityConfig {
 					auth.dispatcherTypeMatchers(DispatcherType.ERROR).permitAll();
 					auth.requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**").permitAll();
 					auth.requestMatchers("/actuator/**").hasRole("ADMIN");
+					auth.requestMatchers("/api/admin/**", "/api/reports/**", "/api/mock-bank/**").hasRole("ADMIN");
 					if (allowDevAuth) {
 						auth.requestMatchers(HttpMethod.POST, "/api/dev/auth/token").permitAll();
 					}
 					auth.anyRequest().authenticated();
 				})
+				.exceptionHandling(ex -> ex.accessDeniedHandler((request, response, accessDeniedException) -> {
+					response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+					response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+					response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+					response.getWriter().write("{\"error\":\"FORBIDDEN\",\"message\":\"Access denied\"}");
+				}))
 				.oauth2ResourceServer(oauth2 -> oauth2
 						.jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter())))
 				.addFilterAfter(new IdempotencyFilter(idempotencyService), BearerTokenAuthenticationFilter.class)

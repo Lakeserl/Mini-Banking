@@ -170,5 +170,43 @@ class AdminReconciliationControllerWebTest {
 						.contentType(MediaType.APPLICATION_JSON)
 						.content("{\"resolutionNotes\":\"again\"}"))
 				.andExpect(status().isConflict());
+
+		// Non-admin sending invalid JSON body must get 403 FORBIDDEN (2-field JSON) before @Valid 400.
+		mockMvc.perform(post("/api/admin/reconciliation/issues/5/resolve")
+						.with(jwt().jwt(j -> j.subject(UUID.randomUUID().toString())))
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{}"))
+				.andExpect(status().isForbidden())
+				.andExpect(jsonPath("$.error").value("FORBIDDEN"))
+				.andExpect(jsonPath("$.message").value("Access denied"))
+				.andExpect(jsonPath("$.timestamp").doesNotExist());
+
+		String maxActor = "a".repeat(ReconciliationIssueRepository.MAX_RESOLVED_BY_LENGTH);
+		ReconciliationIssue resolvedMax = new ReconciliationIssue(5L, ReconciliationIssueType.BANK_MISMATCH,
+				"BANK_MISMATCH:1", "{\"kind\":\"EXTRA\"}", ReconciliationIssueStatus.RESOLVED,
+				NOW, NOW, maxActor, "ok");
+		when(issueRepository.resolve(eq(5L), eq(maxActor), eq("ok"), any())).thenReturn(resolvedMax);
+		mockMvc.perform(post("/api/admin/reconciliation/issues/5/resolve")
+						.with(jwt().jwt(j -> j.subject(maxActor))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN")))
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"resolutionNotes\":\"ok\"}"))
+				.andExpect(status().isOk());
+
+		String tooLongActor = "a".repeat(ReconciliationIssueRepository.MAX_RESOLVED_BY_LENGTH + 1);
+		mockMvc.perform(post("/api/admin/reconciliation/issues/5/resolve")
+						.with(jwt().jwt(j -> j.subject(tooLongActor))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN")))
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"resolutionNotes\":\"ok\"}"))
+				.andExpect(status().isBadRequest());
+
+		String tooLongNotes = "n".repeat(ReconciliationIssueRepository.MAX_RESOLUTION_NOTES_LENGTH + 1);
+		mockMvc.perform(post("/api/admin/reconciliation/issues/5/resolve")
+						.with(jwt().jwt(j -> j.subject(adminId))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN")))
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"resolutionNotes\":\"" + tooLongNotes + "\"}"))
+				.andExpect(status().isBadRequest());
 	}
 }
