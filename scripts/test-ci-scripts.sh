@@ -811,6 +811,7 @@ test_15_github_status_reporter_behavior_and_token_redaction() {
   # Case A: missing GITHUB_STATUS_TOKEN skips cleanly without calling curl
   : > "$MOCK_LOG"
   out_skip=$(PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" \
+    GITHUB_STATUS_TOKEN="" \
     CI_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
     CI_PIPELINE_URL="https://gitlab.example.test/pipe/1" \
     bash "$REPO_ROOT/scripts/ci-github-status.sh" success 2>&1)
