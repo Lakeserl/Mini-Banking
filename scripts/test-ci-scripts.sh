@@ -83,7 +83,7 @@ case "$1" in
     # Enforce real Docker Compose YAML interpolation failures when -f is used without required vars
     if [ -n "$compose_file" ]; then
       if [[ "$compose_file" == *"prod"* ]]; then
-        if [ -z "${POSTGRES_PASSWORD:-}" ] || [ -z "${DB_PASSWORD:-}" ] || [ -z "${PROD_JWT_ISSUER_URI:-}" ] || [ -z "${IMAGE_REF:-}" ] || [ -z "${WITHDRAWAL_ACCOUNT_HASH_PEPPER:-}" ]; then
+        if [ -z "${POSTGRES_PASSWORD:-}" ] || [ -z "${DB_PASSWORD:-}" ] || [ -z "${PROD_JWT_ISSUER_URI:-}" ] || [ -z "${PROD_JWT_AUDIENCES:-}" ] || [ -z "${IMAGE_REF:-}" ] || [ -z "${WITHDRAWAL_ACCOUNT_HASH_PEPPER:-}" ]; then
           echo "ERROR: missing required prod compose env vars for -f $compose_file" >&2
           exit 1
         fi
@@ -147,13 +147,28 @@ case "$1" in
     ;;
   exec)
     if [[ "$*" == *"pg_dump"* ]]; then
+      if [ "${MOCK_PG_DUMP_FAIL:-0}" = "1" ]; then
+        echo "pg_dump: error: mock failure" >&2
+        exit 1
+      fi
+      if [ "${MOCK_PG_DUMP_EMPTY:-0}" = "1" ]; then
+        exit 0
+      fi
       printf 'PGDMP_FAKE_ARCHIVE_DATA\n'
       exit 0
     elif [[ "$*" == *"pg_restore"* ]]; then
       cat >/dev/null
+      if [ "${MOCK_PG_RESTORE_FAIL:-0}" = "1" ]; then
+        echo "pg_restore: error: mock corrupt archive" >&2
+        exit 1
+      fi
       exit 0
     elif [[ "$*" == *"psql"* ]]; then
-      printf '1\n'
+      if [ "${MOCK_DB_EXISTS:-1}" = "1" ]; then
+        printf '1\n'
+      else
+        printf '\n'
+      fi
       exit 0
     fi
     exit 0
@@ -299,6 +314,7 @@ test_6_prod_deploy_dual_pointer_rotation_and_recovery_no_clobber() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     IMAGE_TAG="v1.0.0" \
     bash "$REPO_ROOT/scripts/ci-deploy.sh" prod
@@ -311,6 +327,7 @@ test_6_prod_deploy_dual_pointer_rotation_and_recovery_no_clobber() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     IMAGE_TAG="v1.1.0" \
     bash "$REPO_ROOT/scripts/ci-deploy.sh" prod
@@ -324,6 +341,7 @@ test_6_prod_deploy_dual_pointer_rotation_and_recovery_no_clobber() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     IMAGE_TAG="v1.1.0" \
     bash "$REPO_ROOT/scripts/ci-deploy.sh" prod
@@ -363,6 +381,7 @@ test_7_prod_rollback_stopped_app_stops_dev_and_rolls_back_live_release() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     bash "$REPO_ROOT/scripts/ci-rollback.sh" 2>&1)
   assert_contains "$out_stopped" "Rolling back prod to tag: v1.0.0" "recovers last-known-good when stopped"
@@ -379,6 +398,7 @@ test_7_prod_rollback_stopped_app_stops_dev_and_rolls_back_live_release() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     bash "$REPO_ROOT/scripts/ci-rollback.sh" 2>&1)
   assert_contains "$out_live" "Rolling back prod to tag: v0.9.0" "rolls back live release with registry port to previous-good"
@@ -394,6 +414,7 @@ test_7_prod_rollback_stopped_app_stops_dev_and_rolls_back_live_release() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     bash "$REPO_ROOT/scripts/ci-rollback.sh" 2>&1)
   assert_contains "$out_port" "Rolling back prod to tag: 5000/mini-banking" "does not treat registry port as tag"
@@ -408,6 +429,7 @@ test_7_prod_rollback_stopped_app_stops_dev_and_rolls_back_live_release() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     bash "$REPO_ROOT/scripts/ci-rollback.sh" 2>&1)
   assert_contains "$out_digest" "Rolling back prod to tag: deadbeef" "does not treat sha256 digest as tag"
@@ -534,7 +556,12 @@ EOF
   assert_contains "$(cat "$prod_c")" 'WITHDRAWAL_ACCOUNT_HASH_PEPPER=${WITHDRAWAL_ACCOUNT_HASH_PEPPER:?' "prod compose requires WITHDRAWAL_ACCOUNT_HASH_PEPPER"
   assert_contains "$(cat "$gl")" "WITHDRAWAL_ACCOUNT_HASH_PEPPER=" "gitlab test:prod passes WITHDRAWAL_ACCOUNT_HASH_PEPPER to compose config"
   assert_contains "$(cat "$REPO_ROOT/scripts/ci-deploy.sh")" 'PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER:?' "ci-deploy.sh requires PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER"
+  assert_contains "$(cat "$REPO_ROOT/scripts/ci-deploy.sh")" 'PROD_JWT_AUDIENCES:?' "ci-deploy.sh requires PROD_JWT_AUDIENCES"
   assert_contains "$(cat "$REPO_ROOT/scripts/ci-backup.sh")" 'PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER:-backup-unused' "ci-backup.sh uses <32-byte placeholder when pepper unset"
+  assert_contains "$(cat "$REPO_ROOT/scripts/ci-backup.sh")" 'PROD_JWT_AUDIENCES:-backup-unused' "ci-backup.sh sets placeholder PROD_JWT_AUDIENCES"
+  assert_contains "$(cat "$prod_c")" 'PROD_JWT_AUDIENCES:?' "prod compose requires PROD_JWT_AUDIENCES"
+  assert_contains "$(cat "$gl")" "PROD_JWT_AUDIENCES=" "gitlab test:prod passes PROD_JWT_AUDIENCES to compose config"
+  assert_contains "$(cat "$REPO_ROOT/.env.example")" "PROD_JWT_AUDIENCES=" ".env.example documents PROD_JWT_AUDIENCES"
   assert_contains "$(cat "$leg_c")" '"127.0.0.1:5410:5432"' "legacy docker-compose.yml binds loopback 127.0.0.1"
   assert_contains "$(cat "$prod_grants")" "to_regclass('public.flyway_schema_history')" "init-prod-db-grants.sql guards flyway_schema_history on re-run"
   assert_contains "$(cat "$prod_grants")" "REVOKE ALL ON TABLE public.flyway_schema_history FROM mb_prod_app" "init-prod-db-grants.sql revokes flyway_schema_history from mb_prod_app"
@@ -553,9 +580,13 @@ test_10_dev_backup_quiesces_dev_app_and_parses_custom_db_name() {
   log="$(cat "$MOCK_LOG")"
   assert_contains "$log" "docker-compose.dev.yml stop -t 35 app" "quiesces running dev app before backup/migrate"
   assert_contains "$log" "pg_dump -Fc -U lakeserl -d custom_dev_db" "parses DB name from DEV_DB_URL"
-  stop_line="$(grep -n "docker-compose.dev.yml stop -t 35 app" "$MOCK_LOG" | head -n1 | cut -d: -f1)"
   up_line="$(grep -n "docker-compose.dev.yml up -d --wait postgres" "$MOCK_LOG" | head -n1 | cut -d: -f1)"
-  [ "$stop_line" -lt "$up_line" ] || { echo "Expected dev app stop before postgres up/dump"; return 1; }
+  psql_line="$(grep -n "psql -U lakeserl -d postgres" "$MOCK_LOG" | head -n1 | cut -d: -f1)"
+  stop_line="$(grep -n "docker-compose.dev.yml stop -t 35 app" "$MOCK_LOG" | head -n1 | cut -d: -f1)"
+  dump_line="$(grep -n "pg_dump -Fc -U lakeserl -d custom_dev_db" "$MOCK_LOG" | head -n1 | cut -d: -f1)"
+  [ -n "$up_line" ] && [ -n "$psql_line" ] && [ -n "$stop_line" ] && [ -n "$dump_line" ] \
+    && [ "$up_line" -lt "$psql_line" ] && [ "$psql_line" -lt "$stop_line" ] && [ "$stop_line" -lt "$dump_line" ] \
+    || { echo "Expected up postgres < db_exists < stop app < pg_dump"; return 1; }
 
   # Reject invalid DB name in DEV_DB_URL before executing psql/pg_dump
   set +e
@@ -608,6 +639,7 @@ test_11_deploy_enforces_single_stack_exclusivity_and_ps_a_diagnostics() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     IMAGE_TAG="v1.0.0" \
     bash "$REPO_ROOT/scripts/ci-deploy.sh" prod >/dev/null
@@ -659,12 +691,117 @@ test_12_backup_and_rollback_fail_loudly_when_docker_compose_ps_errors() {
     PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
     PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
     PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
     PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
     bash "$REPO_ROOT/scripts/ci-rollback.sh" 2>&1)
   rc_rb=$?
   set -e
   [ "$rc_rb" -ne 0 ] || { echo "Expected non-zero exit on docker compose ps failure during rollback"; return 1; }
   assert_contains "$out_rb" "Cannot connect to the Docker daemon" "surfaces real docker daemon error"
+}
+
+test_13_backup_db_exists_check_and_failure_recovery() {
+  # Case A: uninitialized DB (db_exists != 1) must NEVER stop running app or call pg_dump
+  set +e
+  out_uninit=$(PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" MOCK_PROD_APP_RUNNING=1 MOCK_DB_EXISTS=0 \
+    PROD_BACKUP_DIR="$TEST_TMP/backups/prod" \
+    PROD_POSTGRES_SUPER_USER=postgres PROD_POSTGRES_SUPER_PASSWORD=dummy \
+    PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
+    PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
+    PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    IMAGE_REF=registry.example/mini-banking:v1.0.0 \
+    bash "$REPO_ROOT/scripts/ci-backup.sh" prod 2>&1)
+  rc_uninit=$?
+  set -e
+  [ "$rc_uninit" -ne 0 ] || { echo "Expected non-zero exit when DB is uninitialized"; return 1; }
+  assert_contains "$out_uninit" "is not initialized yet" "reports uninitialized DB"
+  assert_not_contains "$(cat "$MOCK_LOG")" "stop -t 35 app" "must not stop app when DB is uninitialized"
+  assert_not_contains "$(cat "$MOCK_LOG")" "pg_dump" "must not run pg_dump when DB is uninitialized"
+
+  # Case B: pg_dump failure deletes .tmp and restarts previously stopped prod app via docker start
+  : > "$MOCK_LOG"
+  set +e
+  PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" MOCK_PROD_APP_RUNNING=1 MOCK_PG_DUMP_FAIL=1 \
+    PROD_BACKUP_DIR="$TEST_TMP/backups/prod" \
+    PROD_POSTGRES_SUPER_USER=postgres PROD_POSTGRES_SUPER_PASSWORD=dummy \
+    PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
+    PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
+    PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    IMAGE_REF=registry.example/mini-banking:v1.0.0 \
+    bash "$REPO_ROOT/scripts/ci-backup.sh" prod >/dev/null 2>&1
+  rc_dump=$?
+  set -e
+  [ "$rc_dump" -ne 0 ] || { echo "Expected non-zero exit on pg_dump failure"; return 1; }
+  assert_contains "$(cat "$MOCK_LOG")" "docker start prod-app-cid" "restarts stopped prod app container on pg_dump failure"
+  assert_not_contains "$(cat "$MOCK_LOG")" "up -d app" "must not use docker compose up -d app on failure"
+  [ -z "$(find "$TEST_TMP/backups/prod" -name '*.tmp' 2>/dev/null)" ] || { echo "Expected .tmp file cleaned up"; return 1; }
+
+  # Case C: pg_restore verification failure deletes .tmp and restarts previously stopped dev app
+  : > "$MOCK_LOG"
+  set +e
+  PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" MOCK_DEV_APP_RUNNING=1 MOCK_PG_RESTORE_FAIL=1 \
+    DEV_BACKUP_DIR="$TEST_TMP/backups/dev" \
+    DEV_POSTGRES_SUPER_USER=lakeserl DEV_POSTGRES_SUPER_PASSWORD=dummy \
+    DEV_DB_URL=jdbc:postgresql://postgres:5432/walletledger_dev \
+    DEV_DB_USERNAME=mb_dev DEV_DB_PASSWORD=dummy DEV_JWT_SECRET=dummy-secret-32-bytes-minimum-0000 \
+    bash "$REPO_ROOT/scripts/ci-backup.sh" dev >/dev/null 2>&1
+  rc_restore=$?
+  set -e
+  [ "$rc_restore" -ne 0 ] || { echo "Expected non-zero exit on pg_restore verification failure"; return 1; }
+  assert_contains "$(cat "$MOCK_LOG")" "docker start dev-app-cid" "restarts stopped dev app container on pg_restore failure"
+  [ -z "$(find "$TEST_TMP/backups/dev" -name '*.tmp' 2>/dev/null)" ] || { echo "Expected dev .tmp file cleaned up"; return 1; }
+
+  # Case D: backup success intentionally leaves prod app stopped for migrate
+  : > "$MOCK_LOG"
+  PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" MOCK_PROD_APP_RUNNING=1 \
+    PROD_BACKUP_DIR="$TEST_TMP/backups/prod" \
+    PROD_POSTGRES_SUPER_USER=postgres PROD_POSTGRES_SUPER_PASSWORD=dummy \
+    PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
+    PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
+    PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    IMAGE_REF=registry.example/mini-banking:v1.0.0 \
+    bash "$REPO_ROOT/scripts/ci-backup.sh" prod >/dev/null
+  assert_contains "$(cat "$MOCK_LOG")" "stop -t 35 app" "stops prod app before dump"
+  assert_not_contains "$(cat "$MOCK_LOG")" "docker start prod-app-cid" "leaves prod app stopped on backup success"
+}
+
+test_14_deploy_prod_negative_missing_required_security_vars() {
+  # Missing PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER
+  set +e
+  out_no_pepper=$(PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" \
+    CI_REGISTRY=registry.gitlab.com CI_REGISTRY_USER=gitlab-ci-token CI_JOB_TOKEN=tok \
+    CI_REGISTRY_IMAGE=registry.gitlab.com/lakeserl/mini-banking \
+    PROD_BACKUP_DIR="$TEST_TMP/backups/prod" PROD_DEPLOY_PORT=8081 \
+    PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
+    PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
+    PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_JWT_AUDIENCES=mini-banking-api \
+    IMAGE_TAG="v1.0.0" \
+    bash "$REPO_ROOT/scripts/ci-deploy.sh" prod 2>&1)
+  rc_no_pepper=$?
+  set -e
+  [ "$rc_no_pepper" -ne 0 ] || { echo "Expected failure when PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER is missing"; return 1; }
+  assert_contains "$out_no_pepper" "PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER" "mentions missing pepper var"
+  assert_not_contains "$(cat "$MOCK_LOG")" "up -d" "must not run up -d without pepper"
+
+  # Missing PROD_JWT_AUDIENCES
+  : > "$MOCK_LOG"
+  set +e
+  out_no_aud=$(PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" \
+    CI_REGISTRY=registry.gitlab.com CI_REGISTRY_USER=gitlab-ci-token CI_JOB_TOKEN=tok \
+    CI_REGISTRY_IMAGE=registry.gitlab.com/lakeserl/mini-banking \
+    PROD_BACKUP_DIR="$TEST_TMP/backups/prod" PROD_DEPLOY_PORT=8081 \
+    PROD_POSTGRES_SUPER_PASSWORD=dummy PROD_DB_URL=jdbc:postgresql://postgres:5432/walletledger_prod \
+    PROD_DB_USERNAME=mb_prod_app PROD_DB_PASSWORD=dummy \
+    PROD_JWT_ISSUER_URI=https://issuer.example.test/realms/mini-banking \
+    PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER=dummy-prod-pepper-at-least-32-bytes-0000 \
+    IMAGE_TAG="v1.0.0" \
+    bash "$REPO_ROOT/scripts/ci-deploy.sh" prod 2>&1)
+  rc_no_aud=$?
+  set -e
+  [ "$rc_no_aud" -ne 0 ] || { echo "Expected failure when PROD_JWT_AUDIENCES is missing"; return 1; }
+  assert_contains "$out_no_aud" "PROD_JWT_AUDIENCES" "mentions missing audiences var"
+  assert_not_contains "$(cat "$MOCK_LOG")" "up -d" "must not run up -d without audiences"
 }
 
 run_case "1. dev backup fails fast when prod containers running (no prod vars)" test_1_dev_backup_blocked_when_prod_containers_running_without_prod_env_vars
@@ -679,6 +816,8 @@ run_case "9. gitlab-ci, mirror workflow, Dockerfile, grants & compose security i
 run_case "10. dev backup quiesces dev app & parses/validates DB name from URL" test_10_dev_backup_quiesces_dev_app_and_parses_custom_db_name
 run_case "11. deploy enforces single-stack exclusivity & ps -a readiness diagnostics" test_11_deploy_enforces_single_stack_exclusivity_and_ps_a_diagnostics
 run_case "12. backup and rollback fail loudly on docker compose ps errors" test_12_backup_and_rollback_fail_loudly_when_docker_compose_ps_errors
+run_case "13. backup checks db_exists before stopping app and recovers stopped app on failure" test_13_backup_db_exists_check_and_failure_recovery
+run_case "14. prod deploy fails fast when pepper or JWT audiences are missing" test_14_deploy_prod_negative_missing_required_security_vars
 
 echo "=== Summary: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 [ "$FAIL_COUNT" -eq 0 ]

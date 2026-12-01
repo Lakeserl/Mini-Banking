@@ -62,6 +62,7 @@ else
   export DB_USERNAME="${PROD_DB_USERNAME:-mb_prod_app}"
   export DB_PASSWORD="${PROD_DB_PASSWORD:?Set PROD_DB_PASSWORD}"
   export PROD_JWT_ISSUER_URI="${PROD_JWT_ISSUER_URI:?Set PROD_JWT_ISSUER_URI}"
+  export PROD_JWT_AUDIENCES="${PROD_JWT_AUDIENCES:-backup-unused}"
   # Deliberately <32 bytes so YAML interpolation passes for pg_dump while accidental app boot fails fast.
   export WITHDRAWAL_ACCOUNT_HASH_PEPPER="${PROD_WITHDRAWAL_ACCOUNT_HASH_PEPPER:-backup-unused}"
   export CORS_ALLOWED_ORIGINS="${PROD_CORS_ALLOWED_ORIGINS:-}"
@@ -89,10 +90,6 @@ if [ "$ENV_NAME" = "dev" ]; then
   if [ -n "$other_cids" ]; then
     docker compose -p "$OTHER_PROJECT" down -t 35
   fi
-  dev_app_cid="$(docker compose -f "$COMPOSE_FILE" ps -q app)"
-  if [ -n "$dev_app_cid" ]; then
-    docker compose -f "$COMPOSE_FILE" stop -t 35 app
-  fi
   docker compose -f "$COMPOSE_FILE" up -d --wait postgres
 else
   if [ "$MODE" = "--online" ]; then
@@ -110,10 +107,6 @@ else
     other_cids="$(docker compose -p "$OTHER_PROJECT" ps -q)"
     if [ -n "$other_cids" ]; then
       docker compose -p "$OTHER_PROJECT" down -t 35
-    fi
-    prod_app_cid="$(docker compose -f "$COMPOSE_FILE" ps -q app)"
-    if [ -n "$prod_app_cid" ]; then
-      docker compose -f "$COMPOSE_FILE" stop -t 35 app
     fi
     docker compose -f "$COMPOSE_FILE" up -d --wait postgres
   fi
@@ -133,11 +126,29 @@ if [ "$db_exists" != "1" ]; then
   exit 1
 fi
 
+stopped_app_cid=""
+backup_succeeded=0
+tmp_file=""
+cleanup() {
+  rm -f "${tmp_file:-}"
+  if [ "$backup_succeeded" -ne 1 ] && [ -n "${stopped_app_cid:-}" ]; then
+    echo "Backup failed; restarting previously stopped app container ${stopped_app_cid}..." >&2
+    docker start "$stopped_app_cid" >/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+if [ "$MODE" != "--online" ]; then
+  stopped_app_cid="$(docker compose -f "$COMPOSE_FILE" ps -q app)"
+  if [ -n "$stopped_app_cid" ]; then
+    docker compose -f "$COMPOSE_FILE" stop -t 35 app
+  fi
+fi
+
 timestamp="$(date -u +%Y%m%d-%H%M%S)"
 safe_ref="$(printf '%s' "$REF_LABEL" | tr -c 'A-Za-z0-9._-' '_')"
 final_file="${BACKUP_DIR}/${ENV_NAME}-${timestamp}-${safe_ref}.dump"
 tmp_file="${final_file}.tmp"
-trap 'rm -f "${tmp_file:-}"' EXIT
 
 docker exec -e PGPASSWORD "$pg_cid" pg_dump -Fc -U "$SUPER_USER" -d "$DB_NAME" > "$tmp_file"
 if [ ! -s "$tmp_file" ]; then
@@ -148,6 +159,7 @@ fi
 docker exec -i "$pg_cid" pg_restore --list < "$tmp_file" >/dev/null
 chmod 600 "$tmp_file"
 mv "$tmp_file" "$final_file"
+backup_succeeded=1
 tmp_file=""
 
 old_files="$(ls -1t "${BACKUP_DIR}/${ENV_NAME}-"*.dump 2>/dev/null | tail -n +$((RETENTION + 1)) || true)"
