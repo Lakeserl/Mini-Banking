@@ -219,3 +219,57 @@ nightly:backup-prod:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
   script:
     - bash scripts/ci-backup.sh prod --online
+
+github-status:pending:
+  extends:
+    - .dev_rules
+  stage: .pre
+  allow_failure: true
+  interruptible: true
+  script:
+    - bash scripts/ci-github-status.sh pending
+
+github-status:pending:prod:
+  extends:
+    - .prod_rules
+  stage: .pre
+  allow_failure: true
+  interruptible: true
+  script:
+    - bash scripts/ci-github-status.sh pending
+
+github-status:success:
+  extends:
+    - .dev_rules
+  stage: .post
+  when: on_success
+  allow_failure: true
+  script:
+    - bash scripts/ci-github-status.sh success
+
+github-status:success:prod:
+  extends:
+    - .prod_rules
+  stage: .post
+  when: on_success
+  allow_failure: true
+  script:
+    - bash scripts/ci-github-status.sh success
+
+github-status:failure:
+  extends:
+    - .dev_rules
+  stage: .post
+  when: on_failure
+  allow_failure: true
+  script:
+    - bash scripts/ci-github-status.sh failure
+
+github-status:failure:prod:
+  extends:
+    - .prod_rules
+  stage: .post
+  when: on_failure
+  allow_failure: true
+  script:
+    - bash scripts/ci-github-status.sh failure

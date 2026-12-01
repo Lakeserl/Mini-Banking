@@ -562,6 +562,9 @@ EOF
   assert_contains "$(cat "$prod_c")" 'PROD_JWT_AUDIENCES:?' "prod compose requires PROD_JWT_AUDIENCES"
   assert_contains "$(cat "$gl")" "PROD_JWT_AUDIENCES=" "gitlab test:prod passes PROD_JWT_AUDIENCES to compose config"
   assert_contains "$(cat "$REPO_ROOT/.env.example")" "PROD_JWT_AUDIENCES=" ".env.example documents PROD_JWT_AUDIENCES"
+  assert_contains "$(cat "$gl")" "github-status:pending" "gitlab-ci reports pending status at pipeline start"
+  assert_contains "$(cat "$gl")" "github-status:success" "gitlab-ci reports success status on pipeline pass"
+  assert_contains "$(cat "$gl")" "github-status:failure" "gitlab-ci reports failure status on pipeline fail"
   assert_contains "$(cat "$leg_c")" '"127.0.0.1:5410:5432"' "legacy docker-compose.yml binds loopback 127.0.0.1"
   assert_contains "$(cat "$prod_grants")" "to_regclass('public.flyway_schema_history')" "init-prod-db-grants.sql guards flyway_schema_history on re-run"
   assert_contains "$(cat "$prod_grants")" "REVOKE ALL ON TABLE public.flyway_schema_history FROM mb_prod_app" "init-prod-db-grants.sql revokes flyway_schema_history from mb_prod_app"
@@ -804,6 +807,63 @@ test_14_deploy_prod_negative_missing_required_security_vars() {
   assert_not_contains "$(cat "$MOCK_LOG")" "up -d" "must not run up -d without audiences"
 }
 
+test_15_github_status_reporter_behavior_and_token_redaction() {
+  # Case A: missing GITHUB_STATUS_TOKEN skips cleanly without calling curl
+  : > "$MOCK_LOG"
+  out_skip=$(PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" \
+    CI_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
+    CI_PIPELINE_URL="https://gitlab.example.test/pipe/1" \
+    bash "$REPO_ROOT/scripts/ci-github-status.sh" success 2>&1)
+  assert_contains "$out_skip" "skipping" "skips cleanly when token unset"
+
+  # Case B: invalid state rejected
+  set +e
+  PATH="$MOCK_BIN:$PATH" GITHUB_STATUS_TOKEN="ghp_super_secret_token_value" \
+    CI_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
+    bash "$REPO_ROOT/scripts/ci-github-status.sh" invalid_state >/dev/null 2>&1
+  rc_bad=$?
+  set -e
+  [ "$rc_bad" -ne 0 ] || { echo "Expected non-zero exit for invalid GitHub status state"; return 1; }
+
+  # Case C: valid call sends payload to GitHub Status API via curl without exposing token in argv
+  cat <<'EOF' > "$MOCK_BIN/curl"
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >> "$MOCK_LOG"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -K|--config)
+      cat "$2" >> "$MOCK_LOG"
+      shift 2
+      ;;
+    -d|--data)
+      printf 'DATA=%s\n' "$2" >> "$MOCK_LOG"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '{"state":"success"}\n'
+EOF
+  chmod +x "$MOCK_BIN/curl"
+
+  : > "$MOCK_LOG"
+  PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" \
+    GITHUB_STATUS_TOKEN="ghp_super_secret_token_value" \
+    GITHUB_REPO="Lakeserl/Mini-Banking" \
+    CI_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
+    CI_PIPELINE_URL="https://gitlab.example.test/pipe/42" \
+    bash "$REPO_ROOT/scripts/ci-github-status.sh" success >/dev/null
+
+  curl_line="$(grep '^curl ' "$MOCK_LOG" | head -n1)"
+  assert_not_contains "$curl_line" "ghp_super_secret_token_value" "must not leak token in curl argv"
+  log_full="$(cat "$MOCK_LOG")"
+  assert_contains "$log_full" "https://api.github.com/repos/Lakeserl/Mini-Banking/statuses/0123456789abcdef0123456789abcdef01234567" "posts to GitHub commit status endpoint"
+  assert_contains "$log_full" '"state":"success"' "sends success state"
+  assert_contains "$log_full" '"context":"gitlab/ci-pipeline"' "uses fixed context for branch protection"
+}
+
 run_case "1. dev backup fails fast when prod containers running (no prod vars)" test_1_dev_backup_blocked_when_prod_containers_running_without_prod_env_vars
 run_case "2. backup fails fast when disk < 2048 MB" test_2_backup_fails_when_disk_below_2048mb
 run_case "3. prod backup stops dev via -p, quiesces prod, verifies & rotates" test_3_prod_backup_stops_dev_without_dev_vars_quiesces_prod_verifies_and_rotates
@@ -818,6 +878,7 @@ run_case "11. deploy enforces single-stack exclusivity & ps -a readiness diagnos
 run_case "12. backup and rollback fail loudly on docker compose ps errors" test_12_backup_and_rollback_fail_loudly_when_docker_compose_ps_errors
 run_case "13. backup checks db_exists before stopping app and recovers stopped app on failure" test_13_backup_db_exists_check_and_failure_recovery
 run_case "14. prod deploy fails fast when pepper or JWT audiences are missing" test_14_deploy_prod_negative_missing_required_security_vars
+run_case "15. github status reporter posts without leaking token and skips when unset" test_15_github_status_reporter_behavior_and_token_redaction
 
 echo "=== Summary: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 [ "$FAIL_COUNT" -eq 0 ]
