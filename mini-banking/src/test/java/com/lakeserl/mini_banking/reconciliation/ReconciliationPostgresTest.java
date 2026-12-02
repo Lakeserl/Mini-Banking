@@ -425,6 +425,66 @@ class ReconciliationPostgresTest {
 				.satisfies(issue -> assertThat(issue.status()).isEqualTo(ReconciliationIssueStatus.OPEN));
 	}
 
+	@Test
+	void keysetSweepQueriesPaginateDeterministicallyAcrossIdenticalTimestamps() {
+		UUID walletId = UUID.randomUUID();
+		Instant t1 = Instant.parse("2026-11-15T10:00:00Z");
+		Instant t2 = Instant.parse("2026-11-15T11:00:00Z");
+		Instant from = Instant.parse("2026-11-15T00:00:00Z");
+		Instant cutoff = Instant.parse("2026-11-15T12:00:00Z");
+
+		UUID dep1 = insertHistoryRow(walletId, "DEPOSIT", "IN", "PENDING", t1, t1);
+		UUID dep2 = insertHistoryRow(walletId, "DEPOSIT", "IN", "PENDING", t1, t1);
+		UUID dep3 = insertHistoryRow(walletId, "DEPOSIT", "IN", "PENDING", t2, t2);
+
+		var depPage1 = queryRepository.findStalePendingDeposits(cutoff, 2);
+		assertThat(depPage1).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(dep1, dep2);
+		var depLast = depPage1.getLast();
+		var depPage2 = queryRepository.findStalePendingDepositsAfter(cutoff, depLast.occurredAt(), depLast.id(), 2);
+		assertThat(depPage2).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(dep3);
+
+		UUID wd1 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "PENDING", t1, t1);
+		UUID wd2 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "PENDING", t1, t1);
+		UUID wd3 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "PENDING", t2, t2);
+
+		var wdPage1 = queryRepository.findStalePendingWithdrawals(cutoff, 2);
+		assertThat(wdPage1).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(wd1, wd2);
+		var wdLast = wdPage1.getLast();
+		var wdPage2 = queryRepository.findStalePendingWithdrawalsAfter(cutoff, wdLast.occurredAt(), wdLast.id(), 2);
+		assertThat(wdPage2).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(wd3);
+
+		UUID fail1 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "FAILED", t1, t1);
+		UUID fail2 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "FAILED", t1, t1);
+		UUID fail3 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "FAILED", t2, t2);
+
+		var failPage1 = queryRepository.findFailedWithdrawalsBetween(from, cutoff, 2);
+		assertThat(failPage1).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(fail1, fail2);
+		var failLast = failPage1.getLast();
+		var failPage2 = queryRepository.findFailedWithdrawalsBetweenAfter(from, cutoff, failLast.updatedAt(),
+				failLast.id(), 2);
+		assertThat(failPage2).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(fail3);
+	}
+
+	private UUID insertHistoryRow(UUID walletId, String txType, String direction, String status,
+			Instant occurredAt, Instant updatedAt) {
+		UUID txId = UUID.randomUUID();
+		jdbc.update("""
+				INSERT INTO transaction_history (
+				    transaction_id, wallet_id, tx_type, direction, amount, currency, status,
+				    occurred_at, updated_at
+				) VALUES (?, ?, ?, ?, 100000, 'VND', ?, ?, ?)
+				""", txId, walletId, txType, direction, status,
+				OffsetDateTime.ofInstant(occurredAt, ZoneOffset.UTC),
+				OffsetDateTime.ofInstant(updatedAt, ZoneOffset.UTC));
+		return txId;
+	}
+
 	private void backdateTransactionHistory(UUID transactionId, Instant ts) {
 		OffsetDateTime odt = OffsetDateTime.ofInstant(ts, ZoneOffset.UTC);
 		jdbc.update("UPDATE transaction_history SET occurred_at = ?, updated_at = ? WHERE transaction_id = ?",

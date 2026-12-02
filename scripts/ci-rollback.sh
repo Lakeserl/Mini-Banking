@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ "$#" -ne 0 ]; then
+  echo "Usage: $0 (set ROLLBACK_TAG env var if needed; for DB restore run pg_restore manually first)" >&2
+  exit 2
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKUP_DIR="${PROD_BACKUP_DIR:?Set PROD_BACKUP_DIR}"
 last_good_file="${BACKUP_DIR}/prod-last-known-good.tag"

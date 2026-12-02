@@ -95,8 +95,9 @@ public class ApiExceptionHandler {
 
 	@ExceptionHandler(OptimisticConcurrencyException.class)
 	ResponseEntity<ErrorResponse> handleConcurrency(OptimisticConcurrencyException ex) {
+		log.warn("Optimistic concurrency conflict: {}", ex.getMessage());
 		return ResponseEntity.status(HttpStatus.CONFLICT)
-				.body(new ErrorResponse("CONCURRENCY_CONFLICT", ex.getMessage()));
+				.body(new ErrorResponse("CONCURRENCY_CONFLICT", "Concurrent modification detected; please retry"));
 	}
 
 	@ExceptionHandler(RebuildInProgressException.class)

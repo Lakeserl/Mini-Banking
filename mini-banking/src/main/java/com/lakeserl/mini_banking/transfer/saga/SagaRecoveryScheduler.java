@@ -84,7 +84,7 @@ public class SagaRecoveryScheduler {
 		int processed = 0;
 		for (StuckSaga stuck : stuckList) {
 			try {
-				OptionalInt attemptOpt = sagaStateStore.incrementRetry(stuck.transferId());
+				OptionalInt attemptOpt = sagaStateStore.incrementRetryIfStuck(stuck.transferId(), stuckThreshold);
 				if (attemptOpt.isEmpty()) {
 					continue;
 				}

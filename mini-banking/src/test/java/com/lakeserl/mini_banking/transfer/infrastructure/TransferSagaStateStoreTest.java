@@ -322,6 +322,39 @@ class TransferSagaStateStoreTest {
 	}
 
 	@Test
+	void incrementRetryIfStuckOnlyIncrementsWhenStuckAndNonTerminal() {
+		Instant now = clock.instant();
+		UUID stuckId = UUID.randomUUID();
+		UUID freshId = UUID.randomUUID();
+		UUID terminalStuckId = UUID.randomUUID();
+
+		insertRow(stuckId, UUID.randomUUID(), UUID.randomUUID(), 10_000L, TransferType.STANDARD, null,
+				TransferStatus.DEBITED, now.minusSeconds(60));
+		insertRow(freshId, UUID.randomUUID(), UUID.randomUUID(), 10_000L, TransferType.STANDARD, null,
+				TransferStatus.DEBITED, now.minusSeconds(10));
+		insertRow(terminalStuckId, UUID.randomUUID(), UUID.randomUUID(), 10_000L, TransferType.STANDARD, null,
+				TransferStatus.COMPLETED, now.minusSeconds(120));
+
+		Instant stuckBefore = store.findById(stuckId).orElseThrow().updatedAt();
+		Instant freshBefore = store.findById(freshId).orElseThrow().updatedAt();
+
+		assertThat(store.incrementRetryIfStuck(stuckId, Duration.ofSeconds(30))).isEqualTo(OptionalInt.of(1));
+		// Immediately calling again must return empty because updated_at was just refreshed to now
+		assertThat(store.incrementRetryIfStuck(stuckId, Duration.ofSeconds(30))).isEmpty();
+		assertThat(store.findById(stuckId).orElseThrow().updatedAt()).isAfter(stuckBefore);
+
+		assertThat(store.incrementRetryIfStuck(freshId, Duration.ofSeconds(30))).isEmpty();
+		TransferSagaSummary freshAfter = store.findById(freshId).orElseThrow();
+		assertThat(freshAfter.retryCount()).isZero();
+		assertThat(freshAfter.updatedAt()).isEqualTo(freshBefore);
+
+		assertThat(store.incrementRetryIfStuck(terminalStuckId, Duration.ofSeconds(30))).isEmpty();
+		assertThat(store.incrementRetryIfStuck(UUID.randomUUID(), Duration.ofSeconds(30))).isEmpty();
+		assertThatThrownBy(() -> store.incrementRetryIfStuck(stuckId, Duration.ofSeconds(-1)))
+				.isInstanceOf(IllegalArgumentException.class);
+	}
+
+	@Test
 	void activeRefundConstraintRejectsSecondActiveRefundButAllowsRetryAfterFailed() {
 		UUID source = UUID.randomUUID();
 		UUID dest = UUID.randomUUID();

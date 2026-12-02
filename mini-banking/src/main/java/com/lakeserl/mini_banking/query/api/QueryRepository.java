@@ -193,6 +193,19 @@ public class QueryRepository {
 			LIMIT ?
 			""";
 
+	private static final String SELECT_STALE_PENDING_DEPOSITS_AFTER_SQL = """
+			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
+			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
+			       failure_reason, occurred_at, updated_at
+			FROM transaction_history
+			WHERE tx_type = 'DEPOSIT'
+			  AND status = 'PENDING'
+			  AND occurred_at <= ?
+			  AND (occurred_at, id) > (?, ?)
+			ORDER BY occurred_at ASC, id ASC
+			LIMIT ?
+			""";
+
 	private static final String SELECT_STALE_PENDING_WITHDRAWALS_SQL = """
 			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
 			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
@@ -205,6 +218,19 @@ public class QueryRepository {
 			LIMIT ?
 			""";
 
+	private static final String SELECT_STALE_PENDING_WITHDRAWALS_AFTER_SQL = """
+			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
+			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
+			       failure_reason, occurred_at, updated_at
+			FROM transaction_history
+			WHERE tx_type = 'WITHDRAWAL'
+			  AND status = 'PENDING'
+			  AND occurred_at <= ?
+			  AND (occurred_at, id) > (?, ?)
+			ORDER BY occurred_at ASC, id ASC
+			LIMIT ?
+			""";
+
 	private static final String SELECT_FAILED_WITHDRAWALS_BETWEEN_SQL = """
 			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
 			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
@@ -213,6 +239,19 @@ public class QueryRepository {
 			WHERE tx_type = 'WITHDRAWAL'
 			  AND status = 'FAILED'
 			  AND updated_at >= ? AND updated_at < ?
+			ORDER BY updated_at ASC, id ASC
+			LIMIT ?
+			""";
+
+	private static final String SELECT_FAILED_WITHDRAWALS_BETWEEN_AFTER_SQL = """
+			SELECT id, transaction_id, wallet_id, tx_type, direction, amount, currency, status,
+			       counterpart_wallet_id, counterpart_label, bank_reference, original_transfer_id,
+			       failure_reason, occurred_at, updated_at
+			FROM transaction_history
+			WHERE tx_type = 'WITHDRAWAL'
+			  AND status = 'FAILED'
+			  AND updated_at >= ? AND updated_at < ?
+			  AND (updated_at, id) > (?, ?)
 			ORDER BY updated_at ASC, id ASC
 			LIMIT ?
 			""";
@@ -402,6 +441,20 @@ public class QueryRepository {
 				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC), limit);
 	}
 
+	public List<TransactionHistoryRow> findStalePendingDepositsAfter(Instant olderThan, Instant afterOccurredAt,
+			long afterId, int limit) {
+		Objects.requireNonNull(olderThan, "olderThan");
+		Objects.requireNonNull(afterOccurredAt, "afterOccurredAt");
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
+		return jdbc.query(SELECT_STALE_PENDING_DEPOSITS_AFTER_SQL, TX_MAPPER,
+				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC),
+				OffsetDateTime.ofInstant(afterOccurredAt, ZoneOffset.UTC),
+				afterId,
+				limit);
+	}
+
 	public List<TransactionHistoryRow> findStalePendingWithdrawals(Instant olderThan) {
 		return findStalePendingWithdrawals(olderThan, DEFAULT_SWEEP_BATCH_SIZE);
 	}
@@ -413,6 +466,20 @@ public class QueryRepository {
 		}
 		return jdbc.query(SELECT_STALE_PENDING_WITHDRAWALS_SQL, TX_MAPPER,
 				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC), limit);
+	}
+
+	public List<TransactionHistoryRow> findStalePendingWithdrawalsAfter(Instant olderThan, Instant afterOccurredAt,
+			long afterId, int limit) {
+		Objects.requireNonNull(olderThan, "olderThan");
+		Objects.requireNonNull(afterOccurredAt, "afterOccurredAt");
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
+		return jdbc.query(SELECT_STALE_PENDING_WITHDRAWALS_AFTER_SQL, TX_MAPPER,
+				OffsetDateTime.ofInstant(olderThan, ZoneOffset.UTC),
+				OffsetDateTime.ofInstant(afterOccurredAt, ZoneOffset.UTC),
+				afterId,
+				limit);
 	}
 
 	public List<TransactionHistoryRow> findFailedWithdrawalsBetween(Instant fromInclusive, Instant toExclusive) {
@@ -429,6 +496,22 @@ public class QueryRepository {
 		return jdbc.query(SELECT_FAILED_WITHDRAWALS_BETWEEN_SQL, TX_MAPPER,
 				OffsetDateTime.ofInstant(fromInclusive, ZoneOffset.UTC),
 				OffsetDateTime.ofInstant(toExclusive, ZoneOffset.UTC),
+				limit);
+	}
+
+	public List<TransactionHistoryRow> findFailedWithdrawalsBetweenAfter(Instant fromInclusive, Instant toExclusive,
+			Instant afterUpdatedAt, long afterId, int limit) {
+		Objects.requireNonNull(fromInclusive, "fromInclusive");
+		Objects.requireNonNull(toExclusive, "toExclusive");
+		Objects.requireNonNull(afterUpdatedAt, "afterUpdatedAt");
+		if (limit <= 0) {
+			throw new IllegalArgumentException("limit must be positive");
+		}
+		return jdbc.query(SELECT_FAILED_WITHDRAWALS_BETWEEN_AFTER_SQL, TX_MAPPER,
+				OffsetDateTime.ofInstant(fromInclusive, ZoneOffset.UTC),
+				OffsetDateTime.ofInstant(toExclusive, ZoneOffset.UTC),
+				OffsetDateTime.ofInstant(afterUpdatedAt, ZoneOffset.UTC),
+				afterId,
 				limit);
 	}
 }

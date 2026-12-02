@@ -179,4 +179,11 @@ class WithdrawalTest {
 		assertThat(roundTripped).isEqualTo(v2);
 		assertThat(roundTripped.bankAccountHash()).isEqualTo(hash);
 	}
+
+	@Test
+	void validatePepperRejectsUnresolvedPlaceholderLiteral() {
+		assertThatThrownBy(() -> Withdrawal.validatePepper("${WITHDRAWAL_ACCOUNT_HASH_PEPPER}"))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("placeholder");
+	}
 }

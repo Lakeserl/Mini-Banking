@@ -330,82 +330,102 @@ public class BankReconciliationService {
 		return new ReconciliationRunResult("BANK", opened, checkedAt);
 	}
 
+	private static final int MAX_SWEEP_BATCHES = 200;
+
 	private int reconcileStalePendingDeposits(Instant checkedAt, boolean escalateUnresolved) {
 		int opened = 0;
 		Instant settleCutoff = checkedAt.minusSeconds(pendingDepositThresholdSeconds);
 		Instant escalationCutoff = checkedAt.minusSeconds(pendingEscalationThresholdSeconds);
-		for (TransactionHistoryRow pending : queryRepository.findStalePendingDeposits(settleCutoff)) {
-			String dedupeKey = boundDedupeKey("BANK_MISMATCH:PENDING_DEPOSIT:" + pending.transactionId());
-			String ref = pending.bankReference();
-			try {
-				Optional<BankTransaction> bankTx = (ref == null || ref.isBlank())
-						? Optional.empty()
-						: mockBankGateway.findTransaction(ref);
-				if (bankTx.isPresent()
-						&& ("SUCCESS".equals(bankTx.get().status()) || "REJECTED".equals(bankTx.get().status()))) {
-					BankTransaction tx = bankTx.get();
-					if (!matchesPendingDeposit(pending, tx)) {
-						if (openIssue(dedupeKey, pendingDepositMismatchDetails(pending, ref, tx), checkedAt)) {
-							opened++;
-						}
-						continue;
+		List<TransactionHistoryRow> batch = queryRepository.findStalePendingDeposits(settleCutoff);
+		int batches = 0;
+		while (!batch.isEmpty()) {
+			for (TransactionHistoryRow pending : batch) {
+				opened += reconcileSinglePendingDeposit(pending, checkedAt, escalationCutoff, escalateUnresolved);
+			}
+			batches++;
+			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE || batches >= MAX_SWEEP_BATCHES) {
+				break;
+			}
+			TransactionHistoryRow last = batch.getLast();
+			batch = queryRepository.findStalePendingDepositsAfter(settleCutoff, last.occurredAt(), last.id(),
+					QueryRepository.DEFAULT_SWEEP_BATCH_SIZE);
+		}
+		return opened;
+	}
+
+	private int reconcileSinglePendingDeposit(TransactionHistoryRow pending, Instant checkedAt,
+			Instant escalationCutoff, boolean escalateUnresolved) {
+		int opened = 0;
+		String dedupeKey = boundDedupeKey("BANK_MISMATCH:PENDING_DEPOSIT:" + pending.transactionId());
+		String ref = pending.bankReference();
+		try {
+			Optional<BankTransaction> bankTx = (ref == null || ref.isBlank())
+					? Optional.empty()
+					: safeFindTransaction(ref);
+			if (bankTx.isPresent()
+					&& ("SUCCESS".equals(bankTx.get().status()) || "REJECTED".equals(bankTx.get().status()))) {
+				BankTransaction tx = bankTx.get();
+				if (!matchesPendingDeposit(pending, tx)) {
+					if (openIssue(dedupeKey, pendingDepositMismatchDetails(pending, ref, tx), checkedAt)) {
+						opened++;
 					}
-					Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
-					try {
-						DepositStatus settledStatus = depositCommandHandler.deposit(pending.transactionId(),
-								pending.walletId(), money, ref);
-						if (settledStatus != DepositStatus.PENDING) {
-							issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
-									"Auto-resolved: pending deposit settled (" + settledStatus + ")", checkedAt);
-						}
-					} catch (RuntimeException ex) {
-						log.warn("Failed to settle stale pending deposit {}; opening reconciliation issue",
-								pending.transactionId(), ex);
-						if (openIssue(dedupeKey,
-								Map.of("kind", "PENDING_DEPOSIT_SETTLE_FAILED",
-										"depositId", pending.transactionId().toString(),
-										"walletId", pending.walletId().toString(),
-										"bankReference", ref != null ? ref : "",
-										"bankStatus", tx.status(),
-										"error", ex.getClass().getSimpleName()),
-								checkedAt)) {
-							opened++;
-						}
-					}
-				} else {
-					boolean settled = false;
-					if (ref != null && !ref.isBlank()) {
-						Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
-						settled = depositCommandHandler.settleIfAlreadyVerified(
-								pending.transactionId(), pending.walletId(), money, ref);
-					}
-					if (settled) {
+					return opened;
+				}
+				Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
+				try {
+					DepositStatus settledStatus = depositCommandHandler.deposit(pending.transactionId(),
+							pending.walletId(), money, ref);
+					if (settledStatus != DepositStatus.PENDING) {
 						issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
-								"Auto-resolved: already-verified pending deposit settled", checkedAt);
-					} else if (escalateUnresolved && !pending.occurredAt().isAfter(escalationCutoff)) {
-						if (openIssue(dedupeKey,
-								Map.of("kind", "PENDING_DEPOSIT_UNRESOLVED",
-										"depositId", pending.transactionId().toString(),
-										"walletId", pending.walletId().toString(),
-										"bankReference", ref != null ? ref : "",
-										"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING")),
-								checkedAt)) {
-							opened++;
-						}
+								"Auto-resolved: pending deposit settled (" + settledStatus + ")", checkedAt);
+					}
+				} catch (RuntimeException ex) {
+					log.warn("Failed to settle stale pending deposit {}; opening reconciliation issue",
+							pending.transactionId(), ex);
+					if (openIssue(dedupeKey,
+							Map.of("kind", "PENDING_DEPOSIT_SETTLE_FAILED",
+									"depositId", pending.transactionId().toString(),
+									"walletId", pending.walletId().toString(),
+									"bankReference", ref != null ? ref : "",
+									"bankStatus", tx.status(),
+									"error", ex.getClass().getSimpleName()),
+							checkedAt)) {
+						opened++;
 					}
 				}
-			} catch (RuntimeException ex) {
-				log.warn("Failed to reconcile stale pending deposit {}; opening reconciliation issue",
-						pending.transactionId(), ex);
-				if (openIssue(dedupeKey,
-						Map.of("kind", "PENDING_DEPOSIT_SETTLE_FAILED",
-								"depositId", pending.transactionId().toString(),
-								"walletId", pending.walletId().toString(),
-								"bankReference", ref != null ? ref : "",
-								"error", ex.getClass().getSimpleName()),
-						checkedAt)) {
-					opened++;
+			} else {
+				boolean settled = false;
+				if (ref != null && !ref.isBlank()) {
+					Money money = new Money(pending.amount(), Currency.valueOf(pending.currency()));
+					settled = depositCommandHandler.settleIfAlreadyVerified(
+							pending.transactionId(), pending.walletId(), money, ref);
 				}
+				if (settled) {
+					issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
+							"Auto-resolved: already-verified pending deposit settled", checkedAt);
+				} else if (escalateUnresolved && !pending.occurredAt().isAfter(escalationCutoff)) {
+					if (openIssue(dedupeKey,
+							Map.of("kind", "PENDING_DEPOSIT_UNRESOLVED",
+									"depositId", pending.transactionId().toString(),
+									"walletId", pending.walletId().toString(),
+									"bankReference", ref != null ? ref : "",
+									"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING")),
+							checkedAt)) {
+						opened++;
+					}
+				}
+			}
+		} catch (RuntimeException ex) {
+			log.warn("Failed to reconcile stale pending deposit {}; opening reconciliation issue",
+					pending.transactionId(), ex);
+			if (openIssue(dedupeKey,
+					Map.of("kind", "PENDING_DEPOSIT_SETTLE_FAILED",
+							"depositId", pending.transactionId().toString(),
+							"walletId", pending.walletId().toString(),
+							"bankReference", ref != null ? ref : "",
+							"error", ex.getClass().getSimpleName()),
+					checkedAt)) {
+				opened++;
 			}
 		}
 		return opened;
@@ -415,56 +435,74 @@ public class BankReconciliationService {
 		int opened = 0;
 		Instant settleCutoff = checkedAt.minusSeconds(pendingDepositThresholdSeconds);
 		Instant escalationCutoff = checkedAt.minusSeconds(pendingEscalationThresholdSeconds);
-		for (TransactionHistoryRow pending : queryRepository.findStalePendingWithdrawals(settleCutoff)) {
-			String dedupeKey = boundDedupeKey("BANK_MISMATCH:PENDING_WITHDRAWAL:" + pending.transactionId());
-			try {
-				ReconcileOutcome outcome = withdrawalCommandHandler.reconcilePendingWithdrawal(pending.transactionId());
-				switch (outcome) {
-					case SETTLED -> issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
-							"Auto-resolved: pending withdrawal settled", checkedAt);
-					case MISMATCH -> {
+		List<TransactionHistoryRow> batch = queryRepository.findStalePendingWithdrawals(settleCutoff);
+		int batches = 0;
+		while (!batch.isEmpty()) {
+			for (TransactionHistoryRow pending : batch) {
+				opened += reconcileSinglePendingWithdrawal(pending, checkedAt, escalationCutoff, escalateUnresolved);
+			}
+			batches++;
+			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE || batches >= MAX_SWEEP_BATCHES) {
+				break;
+			}
+			TransactionHistoryRow last = batch.getLast();
+			batch = queryRepository.findStalePendingWithdrawalsAfter(settleCutoff, last.occurredAt(), last.id(),
+					QueryRepository.DEFAULT_SWEEP_BATCH_SIZE);
+		}
+		return opened;
+	}
+
+	private int reconcileSinglePendingWithdrawal(TransactionHistoryRow pending, Instant checkedAt,
+			Instant escalationCutoff, boolean escalateUnresolved) {
+		int opened = 0;
+		String dedupeKey = boundDedupeKey("BANK_MISMATCH:PENDING_WITHDRAWAL:" + pending.transactionId());
+		try {
+			ReconcileOutcome outcome = withdrawalCommandHandler.reconcilePendingWithdrawal(pending.transactionId());
+			switch (outcome) {
+				case SETTLED -> issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
+						"Auto-resolved: pending withdrawal settled", checkedAt);
+				case MISMATCH -> {
+					Optional<BankTransaction> bankTx = safeFindPayout(pending.transactionId());
+					if (openIssue(dedupeKey,
+							Map.of("kind", "PENDING_WITHDRAWAL_MISMATCH",
+									"withdrawalId", pending.transactionId().toString(),
+									"walletId", pending.walletId().toString(),
+									"amount", pending.amount(),
+									"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING"),
+									"bankAmount", bankTx.map(t -> t.amount() != null ? t.amount().amount() : -1L)
+											.orElse(-1L),
+									"bankReference", bankTx.map(t -> t.bankReference() != null ? t.bankReference() : "")
+											.orElse("")),
+							checkedAt)) {
+						opened++;
+					}
+				}
+				case UNRESOLVED -> {
+					if (escalateUnresolved && !pending.occurredAt().isAfter(escalationCutoff)) {
 						Optional<BankTransaction> bankTx = safeFindPayout(pending.transactionId());
 						if (openIssue(dedupeKey,
-								Map.of("kind", "PENDING_WITHDRAWAL_MISMATCH",
+								Map.of("kind", "PENDING_WITHDRAWAL_UNRESOLVED",
 										"withdrawalId", pending.transactionId().toString(),
 										"walletId", pending.walletId().toString(),
 										"amount", pending.amount(),
-										"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING"),
-										"bankAmount", bankTx.map(t -> t.amount() != null ? t.amount().amount() : -1L)
-												.orElse(-1L),
-										"bankReference", bankTx.map(t -> t.bankReference() != null ? t.bankReference() : "")
-												.orElse("")),
+										"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING")),
 								checkedAt)) {
 							opened++;
 						}
 					}
-					case UNRESOLVED -> {
-						if (escalateUnresolved && !pending.occurredAt().isAfter(escalationCutoff)) {
-							Optional<BankTransaction> bankTx = safeFindPayout(pending.transactionId());
-							if (openIssue(dedupeKey,
-									Map.of("kind", "PENDING_WITHDRAWAL_UNRESOLVED",
-											"withdrawalId", pending.transactionId().toString(),
-											"walletId", pending.walletId().toString(),
-											"amount", pending.amount(),
-											"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING")),
-									checkedAt)) {
-								opened++;
-							}
-						}
-					}
 				}
-			} catch (RuntimeException ex) {
-				log.warn("Failed to reconcile stale pending withdrawal {}; opening reconciliation issue",
-						pending.transactionId(), ex);
-				if (openIssue(dedupeKey,
-						Map.of("kind", "PENDING_WITHDRAWAL_SETTLE_FAILED",
-								"withdrawalId", pending.transactionId().toString(),
-								"walletId", pending.walletId().toString(),
-								"amount", pending.amount(),
-								"error", ex.getClass().getSimpleName()),
-						checkedAt)) {
-					opened++;
-				}
+			}
+		} catch (RuntimeException ex) {
+			log.warn("Failed to reconcile stale pending withdrawal {}; opening reconciliation issue",
+					pending.transactionId(), ex);
+			if (openIssue(dedupeKey,
+					Map.of("kind", "PENDING_WITHDRAWAL_SETTLE_FAILED",
+							"withdrawalId", pending.transactionId().toString(),
+							"walletId", pending.walletId().toString(),
+							"amount", pending.amount(),
+							"error", ex.getClass().getSimpleName()),
+					checkedAt)) {
+				opened++;
 			}
 		}
 		return opened;
@@ -475,25 +513,36 @@ public class BankReconciliationService {
 		Instant lookbackStart = checkedAt.minus(Duration.ofDays(failedWithdrawalLookbackDays));
 		Instant dayLookback = dayStart.minus(Duration.ofDays(1));
 		Instant from = dayLookback.isBefore(lookbackStart) ? dayLookback : lookbackStart;
-		for (TransactionHistoryRow failed : queryRepository.findFailedWithdrawalsBetween(from, checkedAt)) {
-			String dedupeKey = boundDedupeKey("BANK_MISMATCH:FAILED_WITHDRAWAL_COMPENSATION:" + failed.transactionId());
-			try {
-				withdrawalCommandHandler.ensureCompensatedIfFailed(failed.transactionId());
-				issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
-						"Auto-resolved: failed withdrawal compensation verified", checkedAt);
-			} catch (RuntimeException ex) {
-				log.warn("Failed to verify compensation for failed withdrawal {}; opening reconciliation issue",
-						failed.transactionId(), ex);
-				if (openIssue(dedupeKey,
-						Map.of("kind", "FAILED_WITHDRAWAL_COMPENSATION_ERROR",
-								"withdrawalId", failed.transactionId().toString(),
-								"walletId", failed.walletId().toString(),
-								"amount", failed.amount(),
-								"error", ex.getClass().getSimpleName()),
-						checkedAt)) {
-					opened++;
+		List<TransactionHistoryRow> batch = queryRepository.findFailedWithdrawalsBetween(from, checkedAt);
+		int batches = 0;
+		while (!batch.isEmpty()) {
+			for (TransactionHistoryRow failed : batch) {
+				String dedupeKey = boundDedupeKey("BANK_MISMATCH:FAILED_WITHDRAWAL_COMPENSATION:" + failed.transactionId());
+				try {
+					withdrawalCommandHandler.ensureCompensatedIfFailed(failed.transactionId());
+					issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
+							"Auto-resolved: failed withdrawal compensation verified", checkedAt);
+				} catch (RuntimeException ex) {
+					log.warn("Failed to verify compensation for failed withdrawal {}; opening reconciliation issue",
+							failed.transactionId(), ex);
+					if (openIssue(dedupeKey,
+							Map.of("kind", "FAILED_WITHDRAWAL_COMPENSATION_ERROR",
+									"withdrawalId", failed.transactionId().toString(),
+									"walletId", failed.walletId().toString(),
+									"amount", failed.amount(),
+									"error", ex.getClass().getSimpleName()),
+							checkedAt)) {
+						opened++;
+					}
 				}
 			}
+			batches++;
+			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE || batches >= MAX_SWEEP_BATCHES) {
+				break;
+			}
+			TransactionHistoryRow last = batch.getLast();
+			batch = queryRepository.findFailedWithdrawalsBetweenAfter(from, checkedAt, last.updatedAt(), last.id(),
+					QueryRepository.DEFAULT_SWEEP_BATCH_SIZE);
 		}
 		return opened;
 	}

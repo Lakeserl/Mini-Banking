@@ -45,7 +45,8 @@ public class MockBankController {
 		String adminId = (jwt != null && jwt.getSubject() != null && !jwt.getSubject().isBlank())
 				? jwt.getSubject()
 				: authentication.getName();
-		log.info("Admin audit: action=READ_MOCK_BANK_TRANSACTION adminId={} bankReference={}", adminId, ref);
+		String safeRef = ref.replace('\r', '_').replace('\n', '_');
+		log.info("Admin audit: action=READ_MOCK_BANK_TRANSACTION adminId={} bankReference={}", adminId, safeRef);
 		return mockBankGateway.findTransaction(ref)
 				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND,
 						"Mock bank transaction not found: " + ref));

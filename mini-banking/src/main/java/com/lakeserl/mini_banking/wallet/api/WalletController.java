@@ -58,7 +58,7 @@ public class WalletController {
 	public record DepositRequest(
 			@Positive long amount,
 			@NotNull Currency currency,
-			@NotBlank @Size(max = 100) @Pattern(regexp = "^[A-Za-z0-9._-]*$", message = "must contain only ASCII letters, digits, '.', '_', or '-'") String bankReference) {
+			@NotBlank @Size(max = 100) @Pattern(regexp = "\\A[A-Za-z0-9._-]*\\z", message = "must contain only ASCII letters, digits, '.', '_', or '-'") String bankReference) {
 	}
 
 	public record DepositResponse(UUID depositId, UUID walletId, DepositStatus status) {
@@ -67,7 +67,7 @@ public class WalletController {
 	public record WithdrawRequest(
 			@Positive long amount,
 			@NotNull Currency currency,
-			@NotBlank @Size(min = 4, max = 64) @Pattern(regexp = "^[A-Za-z0-9._\\- ]*$", message = "must contain only ASCII letters, digits, spaces, '.', '_', or '-'") String bankAccount) {
+			@NotBlank @Size(min = 4, max = 64) @Pattern(regexp = "\\A[A-Za-z0-9._\\- ]*\\z", message = "must contain only ASCII letters, digits, spaces, '.', '_', or '-'") String bankAccount) {
 		@Override
 		public String toString() {
 			String masked = (bankAccount == null || bankAccount.isBlank())

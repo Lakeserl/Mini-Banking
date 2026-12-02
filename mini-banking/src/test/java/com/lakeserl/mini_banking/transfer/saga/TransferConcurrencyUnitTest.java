@@ -369,6 +369,31 @@ class TransferConcurrencyUnitTest {
 		}
 
 		@Override
+		public OptionalInt incrementRetryIfStuck(UUID transferId, Duration olderThan) {
+			Objects.requireNonNull(transferId, "transferId must not be null");
+			Objects.requireNonNull(olderThan, "olderThan must not be null");
+			if (olderThan.isNegative()) {
+				throw new IllegalArgumentException("olderThan must not be negative");
+			}
+			Instant now = clock.instant();
+			Instant cutoff = now.minus(olderThan);
+			AtomicInteger nextAttempt = new AtomicInteger(-1);
+			rows.computeIfPresent(transferId, (id, existing) -> {
+				if (existing.status().isTerminal() || existing.updatedAt().isAfter(cutoff)) {
+					return existing;
+				}
+				int next = existing.retryCount() + 1;
+				nextAttempt.set(next);
+				return new TransferSagaSummary(
+						existing.transferId(), existing.sourceWalletId(), existing.destinationWalletId(),
+						existing.amount(), existing.currency(), existing.type(), existing.originalTransferId(),
+						existing.status(), next, existing.failureReason(), existing.createdAt(), now);
+			});
+			int attempt = nextAttempt.get();
+			return attempt < 0 ? OptionalInt.empty() : OptionalInt.of(attempt);
+		}
+
+		@Override
 		public long sumOutgoingLast24Hours(UUID sourceWalletId) {
 			Instant cutoff = clock.instant().minus(Duration.ofHours(24));
 			return rows.values().stream()

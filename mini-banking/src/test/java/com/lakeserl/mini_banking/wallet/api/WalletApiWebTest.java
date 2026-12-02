@@ -435,4 +435,20 @@ class WalletApiWebTest {
 								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
 				.andExpect(status().isNotFound());
 	}
+
+	@Test
+	void depositRejectsTrailingNewlineInBankReferenceAtBeanValidation() throws Exception {
+		UUID userId = UUID.randomUUID();
+		UUID walletId = Wallet.calculateWalletId(userId, Currency.VND);
+		when(idempotencyService.begin(eq(userId), eq("dep-newline-ref"), anyString()))
+				.thenReturn(new Decision.Acquired(UUID.randomUUID()));
+
+		mockMvc.perform(post("/api/wallets/{walletId}/deposit", walletId)
+						.with(jwt().jwt(j -> j.subject(userId.toString()).claim("roles", List.of("USER"))))
+						.header("Idempotency-Key", "dep-newline-ref")
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"amount\":100000,\"currency\":\"VND\",\"bankReference\":\"REF1\\n\"}"))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error").value("VALIDATION_FAILED"));
+	}
 }

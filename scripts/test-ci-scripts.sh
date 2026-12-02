@@ -460,6 +460,17 @@ test_8_prod_rollback_fails_cleanly_on_missing_or_empty_pointers() {
   set -e
   [ "$rc_empty" -ne 0 ] || { echo "Expected non-zero exit when pointer file is empty"; return 1; }
   assert_contains "$out_empty" "ROLLBACK_TAG" "rejects empty pointer file"
+
+  # Reject unexpected positional CLI args (e.g. prod <backup.dump>) instead of silently ignoring them
+  printf 'v1.0.0\n' > "$TEST_TMP/backups/prod/prod-last-known-good.tag"
+  set +e
+  out_args=$(PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" \
+    PROD_BACKUP_DIR="$TEST_TMP/backups/prod" \
+    bash "$REPO_ROOT/scripts/ci-rollback.sh" prod /tmp/some.dump 2>&1)
+  rc_args=$?
+  set -e
+  [ "$rc_args" -eq 2 ] || { echo "Expected exit 2 when positional args are passed to ci-rollback.sh"; return 1; }
+  assert_contains "$out_args" "pg_restore" "reminds operator to run pg_restore manually"
 }
 
 test_9_gitlab_ci_and_compose_security_invariants() {

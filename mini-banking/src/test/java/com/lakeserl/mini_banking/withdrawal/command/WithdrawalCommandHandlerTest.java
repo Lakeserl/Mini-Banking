@@ -253,4 +253,9 @@ class WithdrawalCommandHandlerTest {
 		assertThat(creditCount).isEqualTo(2);
 		assertThat(handlerA.ensureCompensatedIfFailed(withdrawalId)).isFalse();
 	}
+
+	@Test
+	void testContextProvidesResolvedNonPlaceholderPepper() {
+		assertThat(pepper.contains("${")).isFalse();
+	}
 }

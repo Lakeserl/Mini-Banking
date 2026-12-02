@@ -74,6 +74,11 @@ public final class Withdrawal extends AggregateRoot {
 		if (pepper == null || pepper.isBlank()) {
 			throw new IllegalArgumentException("withdrawal.account-hash.pepper must not be blank");
 		}
+		String trimmed = pepper.trim();
+		if (trimmed.startsWith("${") && trimmed.endsWith("}")) {
+			throw new IllegalArgumentException(
+					"withdrawal.account-hash.pepper must not be an unresolved placeholder");
+		}
 		if (pepper.getBytes(StandardCharsets.UTF_8).length < MIN_PEPPER_BYTES) {
 			throw new IllegalArgumentException(
 					"withdrawal.account-hash.pepper must be at least " + MIN_PEPPER_BYTES + " UTF-8 bytes");

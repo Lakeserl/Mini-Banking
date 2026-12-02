@@ -287,7 +287,10 @@ class BankReconciliationServiceUnitTest {
 				.thenReturn(List.of(
 						txRow(failingDep, walletId, "DEPOSIT", 100_000L, "PENDING", "DEP-ERR", oldTime),
 						txRow(okDep, walletId, "DEPOSIT", 200_000L, "PENDING", "DEP-OK", oldTime)));
-		when(mockBankGateway.findTransaction("DEP-ERR")).thenThrow(new RuntimeException("bank lookup failed"));
+		when(mockBankGateway.findTransaction("DEP-ERR")).thenReturn(Optional.of(
+				new BankTransaction("DEP-ERR", "DEPOSIT", failingDep, Money.vnd(100_000), "SUCCESS", null, oldTime)));
+		when(depositCommandHandler.deposit(failingDep, walletId, Money.vnd(100_000), "DEP-ERR"))
+				.thenThrow(new RuntimeException("deposit settle failed"));
 		when(mockBankGateway.findTransaction("DEP-OK")).thenReturn(Optional.of(
 				new BankTransaction("DEP-OK", "DEPOSIT", okDep, Money.vnd(200_000), "SUCCESS", null, oldTime)));
 		when(depositCommandHandler.deposit(okDep, walletId, Money.vnd(200_000), "DEP-OK"))
@@ -625,6 +628,52 @@ class BankReconciliationServiceUnitTest {
 		verify(queryRepository).findStalePendingDeposits(NOW.minusSeconds(300));
 		verify(queryRepository).findStalePendingWithdrawals(NOW.minusSeconds(300));
 		verify(queryRepository).findFailedWithdrawalsBetween(any(), eq(NOW));
+	}
+
+	@Test
+	void fiveMinuteSweepSuppressesTransientBankExceptionOnStalePendingDeposit() {
+		UUID depositId = UUID.randomUUID();
+		UUID walletId = UUID.randomUUID();
+		TransactionHistoryRow pending = txRow(depositId, walletId, "DEPOSIT", 500_000L, "PENDING",
+				"REF-TIMEOUT-5M", NOW.minusSeconds(600));
+		when(queryRepository.findStalePendingDeposits(NOW.minusSeconds(300)))
+				.thenReturn(List.of(pending));
+		when(mockBankGateway.findTransaction("REF-TIMEOUT-5M"))
+				.thenThrow(new RuntimeException("transient gateway timeout"));
+		when(depositCommandHandler.settleIfAlreadyVerified(eq(depositId), eq(walletId), any(), eq("REF-TIMEOUT-5M")))
+				.thenReturn(false);
+
+		ReconciliationRunResult result = service.reconcileStalePendingTransactions();
+
+		assertThat(result.issuesOpened()).isZero();
+		verify(issueRepository, never()).openIfAbsent(any(), any(), any(), any());
+	}
+
+	@Test
+	void failedWithdrawalSweepPaginatesPast500RowBatchCap() {
+		UUID walletId = UUID.randomUUID();
+		Instant occurredAt = NOW.minusSeconds(7200);
+		List<TransactionHistoryRow> firstBatch = new java.util.ArrayList<>(QueryRepository.DEFAULT_SWEEP_BATCH_SIZE);
+		for (int i = 1; i <= QueryRepository.DEFAULT_SWEEP_BATCH_SIZE; i++) {
+			firstBatch.add(new TransactionHistoryRow(i, UUID.randomUUID(), walletId, "WITHDRAWAL", "OUT",
+					100_000L, "VND", "FAILED", null, "BANK_SETTLEMENT", null, null, "ERR", occurredAt, occurredAt));
+		}
+		UUID overflowId = UUID.randomUUID();
+		TransactionHistoryRow overflowRow = new TransactionHistoryRow(501L, overflowId, walletId, "WITHDRAWAL", "OUT",
+				100_000L, "VND", "FAILED", null, "BANK_SETTLEMENT", null, null, "ERR",
+				occurredAt.plusSeconds(1), occurredAt.plusSeconds(1));
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE.minusDays(1), BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+		when(queryRepository.findFailedWithdrawalsBetween(any(), eq(NOW))).thenReturn(firstBatch);
+		when(queryRepository.findFailedWithdrawalsBetweenAfter(any(), eq(NOW), eq(occurredAt),
+				eq((long) QueryRepository.DEFAULT_SWEEP_BATCH_SIZE), eq(QueryRepository.DEFAULT_SWEEP_BATCH_SIZE)))
+				.thenReturn(List.of(overflowRow));
+
+		service.runDailyReconciliation();
+
+		verify(withdrawalCommandHandler).ensureCompensatedIfFailed(overflowId);
 	}
 
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,

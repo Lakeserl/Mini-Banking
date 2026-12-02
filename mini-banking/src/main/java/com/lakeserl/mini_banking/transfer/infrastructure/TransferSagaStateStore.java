@@ -107,6 +107,17 @@ public class TransferSagaStateStore {
 			RETURNING retry_count
 			""";
 
+	private static final String INCREMENT_RETRY_STUCK = """
+			UPDATE transfer_saga_state
+			SET retry_count = retry_count + 1,
+			    updated_at = ?
+			WHERE transfer_id = ?
+			  AND status IN (""" + NON_TERMINAL_STATUS_SQL_LIST + """
+			)
+			  AND updated_at <= ?
+			RETURNING retry_count
+			""";
+
 	private static final String SUM_IN_FLIGHT_CLEARING = """
 			SELECT COALESCE(SUM(amount), 0)
 			FROM transfer_saga_state
@@ -226,6 +237,20 @@ public class TransferSagaStateStore {
 		Objects.requireNonNull(transferId, "transferId must not be null");
 		OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
 		List<Integer> rows = jdbc.query(INCREMENT_RETRY, (rs, i) -> rs.getInt("retry_count"), now, transferId);
+		return rows.isEmpty() ? OptionalInt.empty() : OptionalInt.of(rows.getFirst());
+	}
+
+	public OptionalInt incrementRetryIfStuck(UUID transferId, Duration olderThan) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		Objects.requireNonNull(olderThan, "olderThan must not be null");
+		if (olderThan.isNegative()) {
+			throw new IllegalArgumentException("olderThan must not be negative");
+		}
+		Instant nowInstant = clock.instant();
+		OffsetDateTime now = OffsetDateTime.ofInstant(nowInstant, ZoneOffset.UTC);
+		OffsetDateTime cutoff = OffsetDateTime.ofInstant(nowInstant.minus(olderThan), ZoneOffset.UTC);
+		List<Integer> rows = jdbc.query(INCREMENT_RETRY_STUCK, (rs, i) -> rs.getInt("retry_count"),
+				now, transferId, cutoff);
 		return rows.isEmpty() ? OptionalInt.empty() : OptionalInt.of(rows.getFirst());
 	}
 

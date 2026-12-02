@@ -419,11 +419,12 @@ class SagaRecoverySchedulerUnitTest {
 		UUID transferId = UUID.randomUUID();
 		when(raceStore.findStuck(any(Duration.class), anyInt()))
 				.thenReturn(List.of(new TransferSagaStateStore.StuckSaga(transferId, TransferStatus.DEBITED, 0)));
-		when(raceStore.incrementRetry(transferId)).thenReturn(OptionalInt.empty());
+		when(raceStore.incrementRetryIfStuck(transferId, Duration.ofSeconds(30))).thenReturn(OptionalInt.empty());
 		SagaRecoveryScheduler raceScheduler = new SagaRecoveryScheduler(
 				raceStore, spyOrchestrator, Duration.ofSeconds(30), 3, 50);
 
 		assertThat(raceScheduler.recoverOnce()).isZero();
+		verify(raceStore).incrementRetryIfStuck(transferId, Duration.ofSeconds(30));
 		verify(spyOrchestrator, never()).resume(any(UUID.class), anyInt(), anyInt());
 	}
 
@@ -633,6 +634,16 @@ class SagaRecoverySchedulerUnitTest {
 					existing.originalTransferId(), existing.status(), next, existing.failureReason(),
 					existing.createdAt(), clock.instant()));
 			return OptionalInt.of(next);
+		}
+
+		@Override
+		public OptionalInt incrementRetryIfStuck(UUID transferId, Duration olderThan) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant cutoff = clock.instant().minus(olderThan);
+			if (existing == null || existing.status().isTerminal() || existing.updatedAt().isAfter(cutoff)) {
+				return OptionalInt.empty();
+			}
+			return incrementRetry(transferId);
 		}
 
 		@Override

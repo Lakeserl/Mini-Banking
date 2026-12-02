@@ -20,6 +20,7 @@ public class PostgresContainerInitializer implements ApplicationContextInitializ
 		TestPropertySourceUtils.addInlinedPropertiesToEnvironment(context,
 				"spring.datasource.url=" + POSTGRES.getJdbcUrl(),
 				"spring.datasource.username=" + POSTGRES.getUsername(),
-				"spring.datasource.password=" + POSTGRES.getPassword());
+				"spring.datasource.password=" + POSTGRES.getPassword(),
+				"withdrawal.account-hash.pepper=test-only-withdrawal-account-hash-pepper-at-least-32-bytes");
 	}
 }
