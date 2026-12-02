@@ -146,7 +146,8 @@ class SecurityConfigTest {
 		assertThat(corsConfig.getAllowedOrigins()).containsExactly("http://localhost:3000", "https://app.example.com");
 		assertThat(corsConfig.getAllowedMethods()).containsExactlyInAnyOrder("GET", "POST", "OPTIONS");
 		assertThat(corsConfig.getAllowedHeaders())
-				.containsExactlyInAnyOrder("Authorization", "Content-Type", "Idempotency-Key");
+				.containsExactlyInAnyOrder("Authorization", "Content-Type", "Idempotency-Key", "X-Correlation-Id");
+		assertThat(corsConfig.getExposedHeaders()).containsExactly("X-Correlation-Id");
 		assertThat(corsConfig.getAllowCredentials()).isFalse();
 		assertThat(corsConfig.getMaxAge()).isEqualTo(3600L);
 
