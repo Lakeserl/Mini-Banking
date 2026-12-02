@@ -41,6 +41,7 @@ import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
 import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
+import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
@@ -59,6 +60,12 @@ public class SecurityConfig {
 	SecurityFilterChain securityFilterChain(HttpSecurity http, IdempotencyService idempotencyService,
 			ObjectProvider<DevAuthController> devAuthControllerProvider) {
 		boolean allowDevAuth = devAuthControllerProvider.getIfAvailable() != null;
+		AuthenticationEntryPoint unauthorizedEntryPoint = (request, response, authException) -> {
+			response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+			response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+			response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+			response.getWriter().write("{\"error\":\"UNAUTHORIZED\",\"message\":\"Authentication required\"}");
+		};
 		return http
 				.cors(Customizer.withDefaults())
 				.csrf(AbstractHttpConfigurer::disable)
@@ -73,13 +80,16 @@ public class SecurityConfig {
 					}
 					auth.anyRequest().authenticated();
 				})
-				.exceptionHandling(ex -> ex.accessDeniedHandler((request, response, accessDeniedException) -> {
-					response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-					response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-					response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-					response.getWriter().write("{\"error\":\"FORBIDDEN\",\"message\":\"Access denied\"}");
-				}))
+				.exceptionHandling(ex -> ex
+						.authenticationEntryPoint(unauthorizedEntryPoint)
+						.accessDeniedHandler((request, response, accessDeniedException) -> {
+							response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+							response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+							response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+							response.getWriter().write("{\"error\":\"FORBIDDEN\",\"message\":\"Access denied\"}");
+						}))
 				.oauth2ResourceServer(oauth2 -> oauth2
+						.authenticationEntryPoint(unauthorizedEntryPoint)
 						.jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter())))
 				.addFilterAfter(new IdempotencyFilter(idempotencyService), BearerTokenAuthenticationFilter.class)
 				.build();

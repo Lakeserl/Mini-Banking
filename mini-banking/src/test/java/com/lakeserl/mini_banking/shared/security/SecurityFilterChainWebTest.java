@@ -1,10 +1,12 @@
 package com.lakeserl.mini_banking.shared.security;
 
+import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.util.UUID;
@@ -16,6 +18,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.jwt.BadJwtException;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
@@ -63,7 +66,16 @@ class SecurityFilterChainWebTest {
 		mockMvc.perform(get("/actuator/health/readiness")).andExpect(status().isNotFound());
 
 		mockMvc.perform(get("/actuator/prometheus"))
-				.andExpect(status().isUnauthorized());
+				.andExpect(status().isUnauthorized())
+				.andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
+				.andExpect(jsonPath("$.message").value("Authentication required"));
+
+		when(jwtDecoder.decode("invalid-token")).thenThrow(new BadJwtException("bad token"));
+		mockMvc.perform(get("/api/mock-bank/transactions/REF-1")
+						.header(HttpHeaders.AUTHORIZATION, "Bearer invalid-token"))
+				.andExpect(status().isUnauthorized())
+				.andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
+				.andExpect(jsonPath("$.message").value("Authentication required"));
 
 		mockMvc.perform(get("/actuator/prometheus")
 						.with(jwt().jwt(j -> j.subject(UUID.randomUUID().toString()))))

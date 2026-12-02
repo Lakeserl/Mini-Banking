@@ -18,8 +18,10 @@ import java.util.Set;
 import java.util.UUID;
 
 import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Validation;
 import jakarta.validation.Validator;
+import jakarta.validation.constraints.Min;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +36,7 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -46,6 +49,7 @@ import org.springframework.web.server.ResponseStatusException;
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
 import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.Money;
+import com.lakeserl.mini_banking.shared.eventsourcing.OptimisticConcurrencyException;
 import com.lakeserl.mini_banking.transfer.api.TransferController;
 import com.lakeserl.mini_banking.transfer.domain.Transfer;
 import com.lakeserl.mini_banking.transfer.domain.TransferType;
@@ -92,6 +96,26 @@ class ApiExceptionHandlerWebTest {
 		@GetMapping("/probe/boom")
 		String boom() {
 			throw new RuntimeException("internal-db-secret-details");
+		}
+
+		@GetMapping("/probe/concurrency")
+		String concurrency() {
+			throw new OptimisticConcurrencyException("Version 7 of aggregate 1234 already exists");
+		}
+
+		@GetMapping("/probe/method-validation")
+		String methodValidation(@RequestParam @Min(1) int count) {
+			return String.valueOf(count);
+		}
+
+		@GetMapping("/probe/constraint-violation")
+		String constraintViolation() {
+			throw new ConstraintViolationException("invalid field", Set.of());
+		}
+
+		@GetMapping("/probe/binding")
+		String binding() throws ServletRequestBindingException {
+			throw new ServletRequestBindingException("missing binding");
 		}
 	}
 
@@ -155,6 +179,23 @@ class ApiExceptionHandlerWebTest {
 				.andExpect(status().isInternalServerError())
 				.andExpect(jsonPath("$.error").value("INTERNAL_ERROR"))
 				.andExpect(jsonPath("$.message").value("An unexpected error occurred"));
+
+		mockMvc.perform(get("/probe/concurrency"))
+				.andExpect(status().isConflict())
+				.andExpect(jsonPath("$.error").value("CONCURRENCY_CONFLICT"))
+				.andExpect(jsonPath("$.message").value("Concurrent modification detected; please retry"));
+
+		mockMvc.perform(get("/probe/method-validation").param("count", "0"))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error").value("VALIDATION_FAILED"));
+
+		mockMvc.perform(get("/probe/constraint-violation"))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error").value("VALIDATION_FAILED"));
+
+		mockMvc.perform(get("/probe/binding"))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error").value("INVALID_REQUEST"));
 	}
 
 	@Test

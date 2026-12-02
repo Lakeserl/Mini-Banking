@@ -2,6 +2,8 @@ package com.lakeserl.mini_banking.shared.api;
 
 import java.util.stream.Collectors;
 
+import jakarta.validation.ConstraintViolationException;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -14,8 +16,10 @@ import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
+import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
@@ -143,6 +147,37 @@ public class ApiExceptionHandler {
 				.collect(Collectors.joining("; "));
 		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
 				.body(new ErrorResponse("VALIDATION_FAILED", details));
+	}
+
+	@ExceptionHandler(HandlerMethodValidationException.class)
+	ResponseEntity<ErrorResponse> handleMethodValidation(HandlerMethodValidationException ex) {
+		String details = ex.getValueResults().stream()
+				.flatMap(vr -> vr.getResolvableErrors().stream())
+				.map(err -> err.getDefaultMessage() != null ? err.getDefaultMessage() : "Invalid value")
+				.collect(Collectors.joining("; "));
+		if (details.isBlank()) {
+			details = "Validation failed";
+		}
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("VALIDATION_FAILED", details));
+	}
+
+	@ExceptionHandler(ConstraintViolationException.class)
+	ResponseEntity<ErrorResponse> handleConstraintViolation(ConstraintViolationException ex) {
+		String details = ex.getConstraintViolations().stream()
+				.map(v -> v.getPropertyPath() + ": " + v.getMessage())
+				.collect(Collectors.joining("; "));
+		if (details.isBlank()) {
+			details = "Validation failed";
+		}
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("VALIDATION_FAILED", details));
+	}
+
+	@ExceptionHandler(ServletRequestBindingException.class)
+	ResponseEntity<ErrorResponse> handleServletBinding(ServletRequestBindingException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("INVALID_REQUEST", "Invalid request binding"));
 	}
 
 	@ExceptionHandler(AccessDeniedException.class)
