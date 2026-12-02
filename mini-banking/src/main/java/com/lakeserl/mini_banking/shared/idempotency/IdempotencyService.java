@@ -122,6 +122,15 @@ public class IdempotencyService {
 				}
 
 				ExistingKeyRow existing = rows.getFirst();
+				boolean activeLease = ("IN_PROGRESS".equals(existing.status()) || "RETRYING".equals(existing.status()))
+						&& !existing.leaseStale();
+				if (activeLease) {
+					if (!requestHash.equals(existing.requestHash())) {
+						return new Decision.HashMismatch();
+					}
+					return new Decision.InProgress();
+				}
+
 				if (existing.expired()) {
 					jdbc.update("""
 							UPDATE idempotency_keys
@@ -144,7 +153,8 @@ public class IdempotencyService {
 				if ("IN_PROGRESS".equals(existing.status()) && existing.leaseStale()) {
 					jdbc.update("""
 							UPDATE idempotency_keys
-							SET lease_token = ?, created_at = now()
+							SET lease_token = ?, created_at = now(),
+							    expires_at = GREATEST(expires_at, now() + interval '24 hours')
 							WHERE user_id = ? AND idempotency_key = ?
 							""", leaseToken, userId, idempotencyKey);
 					return new Decision.Acquired(leaseToken);
@@ -153,7 +163,8 @@ public class IdempotencyService {
 				if ("PENDING".equals(existing.status()) || ("RETRYING".equals(existing.status()) && existing.leaseStale())) {
 					jdbc.update("""
 							UPDATE idempotency_keys
-							SET status = 'RETRYING', lease_token = ?, created_at = now()
+							SET status = 'RETRYING', lease_token = ?, created_at = now(),
+							    expires_at = GREATEST(expires_at, now() + interval '24 hours')
 							WHERE user_id = ? AND idempotency_key = ?
 							""", leaseToken, userId, idempotencyKey);
 					return new Decision.Acquired(leaseToken);
@@ -228,7 +239,11 @@ public class IdempotencyService {
 	}
 
 	public int cleanupExpired() {
-		return jdbc.update("DELETE FROM idempotency_keys WHERE expires_at <= now()");
+		return jdbc.update("""
+				DELETE FROM idempotency_keys
+				WHERE expires_at <= now()
+				  AND (status IN ('COMPLETED', 'PENDING') OR created_at <= now() - make_interval(secs => ?))
+				""", (double) inProgressLeaseSeconds);
 	}
 
 	public static String sha256(String method, String path, byte[] body) {

@@ -131,15 +131,16 @@ class IdempotencyServiceUnitTest {
 
 	@Test
 	void cleanupExpiredDeletesExpiredKeysAndReturnsCount() {
-		when(jdbc.update(anyString())).thenReturn(7);
+		when(jdbc.update(anyString(), eq(120.0d))).thenReturn(7);
 
 		int deleted = service.cleanupExpired();
 
 		assertThat(deleted).isEqualTo(7);
 		ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
-		verify(jdbc).update(sql.capture());
+		verify(jdbc).update(sql.capture(), eq(120.0d));
 		assertThat(sql.getValue())
 				.contains("DELETE FROM idempotency_keys")
-				.contains("expires_at <= now()");
+				.contains("expires_at <= now()")
+				.contains("make_interval");
 	}
 }

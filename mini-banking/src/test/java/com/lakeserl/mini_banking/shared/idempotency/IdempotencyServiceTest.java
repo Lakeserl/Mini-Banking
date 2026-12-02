@@ -264,4 +264,30 @@ class IdempotencyServiceTest {
 		assertThat(reclaimed).isInstanceOf(Decision.Acquired.class);
 		assertThat(((Decision.Acquired) reclaimed).leaseToken()).isNotEqualTo(token1);
 	}
+
+	@Test
+	void activeNonStaleLeaseIsProtectedFromCleanupAndExpiryOverwriteAndReclaimExtendsExpiry() {
+		UUID userId = UUID.randomUUID();
+		String key = "expiry-race-" + UUID.randomUUID();
+		String hashA = IdempotencyService.sha256("POST", "/api/transfers", "{\"amount\":100000}".getBytes());
+		String hashB = IdempotencyService.sha256("POST", "/api/transfers", "{\"amount\":200000}".getBytes());
+
+		service.begin(userId, key, hashA);
+		jdbc.update(
+				"UPDATE idempotency_keys SET created_at = now() - interval '10 seconds', expires_at = now() - interval '5 seconds' WHERE user_id = ? AND idempotency_key = ?",
+				userId, key);
+
+		assertThat(service.cleanupExpired()).isZero();
+		assertThat(service.begin(userId, key, hashA)).isInstanceOf(Decision.InProgress.class);
+		assertThat(service.begin(userId, key, hashB)).isInstanceOf(Decision.HashMismatch.class);
+
+		jdbc.update(
+				"UPDATE idempotency_keys SET created_at = now() - interval '5 minutes', expires_at = now() + interval '1 minute' WHERE user_id = ? AND idempotency_key = ?",
+				userId, key);
+		assertThat(service.begin(userId, key, hashA)).isInstanceOf(Decision.Acquired.class);
+		Boolean extended = jdbc.queryForObject(
+				"SELECT (expires_at > now() + interval '23 hours') FROM idempotency_keys WHERE user_id = ? AND idempotency_key = ?",
+				Boolean.class, userId, key);
+		assertThat(extended).isTrue();
+	}
 }
