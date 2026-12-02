@@ -136,4 +136,34 @@ class QueryProjectorsPostgresTest {
 		assertThat(reports.getFirst().totalDeposit()).isEqualTo(new BigInteger("10000000000000000000"));
 		assertThat(reports.getFirst().transactionCount()).isEqualTo(2L);
 	}
+
+	@Test
+	void outOfOrderTransferEventsNeverRegressTerminalStatusAndMissingRowFailsFast() {
+		UUID transferId = UUID.randomUUID();
+		UUID sourceId = UUID.randomUUID();
+		UUID destId = UUID.randomUUID();
+		Instant ts = Instant.parse("2026-11-23T02:00:00Z");
+
+		txHistoryProjector.project(UUID.randomUUID(),
+				new com.lakeserl.mini_banking.transfer.domain.events.TransferInitiated(
+						transferId, sourceId, destId, Money.vnd(50_000L),
+						com.lakeserl.mini_banking.transfer.domain.TransferType.STANDARD, null),
+				ts);
+		txHistoryProjector.project(UUID.randomUUID(),
+				new com.lakeserl.mini_banking.transfer.domain.events.TransferCompleted(transferId),
+				ts.plusSeconds(2));
+		txHistoryProjector.project(UUID.randomUUID(),
+				new com.lakeserl.mini_banking.transfer.domain.events.TransferDebitCompleted(transferId),
+				ts.plusSeconds(1));
+
+		var statuses = jdbc.queryForList(
+				"SELECT status FROM transaction_history WHERE transaction_id = ?",
+				String.class, transferId);
+		assertThat(statuses).containsExactly("COMPLETED", "COMPLETED");
+
+		UUID missingId = UUID.randomUUID();
+		org.assertj.core.api.Assertions.assertThatThrownBy(() -> txHistoryProjector.project(UUID.randomUUID(),
+				new com.lakeserl.mini_banking.transfer.domain.events.TransferCompleted(missingId), ts))
+				.isInstanceOf(IllegalStateException.class);
+	}
 }

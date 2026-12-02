@@ -72,6 +72,21 @@ public class TransactionHistoryProjector {
 			    failure_reason = COALESCE(?, failure_reason),
 			    updated_at = ?
 			WHERE transaction_id = ?
+			  AND (
+			    (tx_type IN ('DEPOSIT', 'WITHDRAWAL') AND status = 'PENDING')
+			    OR (
+			      tx_type IN ('TRANSFER', 'REFUND')
+			      AND (
+			        (? = 'DEBITED' AND status = 'INITIATED')
+			        OR (? = 'REVERSING' AND status IN ('INITIATED', 'DEBITED'))
+			        OR (? IN ('COMPLETED', 'FAILED', 'REVERSED') AND status NOT IN ('COMPLETED', 'FAILED', 'REVERSED'))
+			      )
+			    )
+			  )
+			""";
+
+	private static final String EXISTS_TX_SQL = """
+			SELECT EXISTS (SELECT 1 FROM transaction_history WHERE transaction_id = ?)
 			""";
 
 	private static final String SELECT_TX_META_SQL = """
@@ -187,9 +202,13 @@ public class TransactionHistoryProjector {
 
 	private void updateStatus(UUID transactionId, String status, String bankReference, String failureReason,
 			OffsetDateTime updatedAt) {
-		int updated = jdbc.update(UPDATE_STATUS_SQL, status, bankReference, failureReason, updatedAt, transactionId);
+		int updated = jdbc.update(UPDATE_STATUS_SQL, status, bankReference, failureReason, updatedAt, transactionId,
+				status, status, status);
 		if (updated == 0) {
-			throw new IllegalStateException("Transaction history row missing for status update: " + transactionId);
+			Boolean exists = jdbc.queryForObject(EXISTS_TX_SQL, Boolean.class, transactionId);
+			if (!Boolean.TRUE.equals(exists)) {
+				throw new IllegalStateException("Transaction history row missing for status update: " + transactionId);
+			}
 		}
 	}
 
