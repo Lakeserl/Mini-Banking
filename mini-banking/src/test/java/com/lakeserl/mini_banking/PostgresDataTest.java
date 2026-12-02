@@ -5,7 +5,7 @@ import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
-import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.jdbc.test.autoconfigure.JdbcTest;
 import org.springframework.boot.jdbc.test.autoconfigure.AutoConfigureTestDatabase;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration;
@@ -21,17 +21,16 @@ import com.lakeserl.mini_banking.shared.eventsourcing.PostgresEventStore;
 import com.lakeserl.mini_banking.shared.eventsourcing.PostgresSnapshotStore;
 
 /**
- * JPA slice against a real PostgreSQL (Testcontainers) with the event sourcing beans.
+ * JDBC slice against a real PostgreSQL (Testcontainers) with the event sourcing beans.
  * Not wrapped in a test transaction: tests need real commits, locks and unique-constraint failures.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.TYPE)
-@DataJpaTest
+@JdbcTest
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 @Transactional(propagation = Propagation.NOT_SUPPORTED)
 @ContextConfiguration(initializers = PostgresContainerInitializer.class)
 @TestPropertySource(properties = {
-		"spring.jpa.hibernate.ddl-auto=validate",
 		"spring.datasource.hikari.maximum-pool-size=30" })
 @ImportAutoConfiguration(FlywayAutoConfiguration.class)
 @Import({ EventSourcingConfig.class, EventSerializer.class, PostgresEventStore.class,

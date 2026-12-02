@@ -14,10 +14,6 @@ spring:
       shutdown:
         await-termination: true
         await-termination-period: 25s
-  jpa:
-    open-in-view: false
-    hibernate:
-      ddl-auto: validate
   flyway:
     enabled: true
   kafka:
