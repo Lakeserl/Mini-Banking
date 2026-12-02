@@ -34,6 +34,11 @@ outbox:
     enabled: true
     poll-interval-ms: 200
     batch-size: 100
+  cleanup:
+    enabled: true
+    retention-days: 7
+    batch-size: 1000
+    cron: "0 15 3 * * *"
 
 idempotency:
   in-progress-lease-seconds: 120

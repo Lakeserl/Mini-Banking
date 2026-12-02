@@ -167,4 +167,23 @@ class OutboxRelayTest {
 		assertThat(registry.get("mini_banking.outbox.published").counter().count()).isEqualTo(1.0);
 		assertThat(registry.get("mini_banking.outbox.publish_failed").counter().count()).isEqualTo(1.0);
 	}
+
+	@Test
+	void cleanupPublishedDeletesOnlyExpiredPublishedRowsUpToBatchSize() {
+		List<Long> ids = insertRows(4);
+		jdbc.update("UPDATE outbox SET published_at = now() - interval '10 days' WHERE id IN (?, ?)",
+				ids.get(0), ids.get(1));
+		jdbc.update("UPDATE outbox SET published_at = now() - interval '2 days' WHERE id = ?", ids.get(2));
+		// ids.get(3) remains unpublished (published_at IS NULL)
+
+		OutboxRelay relay = new OutboxRelay(jdbc, tx, new FakePublisher(), 100);
+		int deletedBatch1 = relay.cleanupPublished(7, 1);
+		assertThat(deletedBatch1).isEqualTo(1);
+
+		int deletedBatch2 = relay.cleanupPublished(7, 10);
+		assertThat(deletedBatch2).isEqualTo(1);
+
+		List<Long> remainingIds = jdbc.queryForList("SELECT id FROM outbox ORDER BY id", Long.class);
+		assertThat(remainingIds).containsExactly(ids.get(2), ids.get(3));
+	}
 }

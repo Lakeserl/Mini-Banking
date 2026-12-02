@@ -36,12 +36,32 @@ public class OutboxRelay {
 			FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED
 			""";
 
+	private static final String DELETE_EXPIRED_PUBLISHED = """
+			DELETE FROM outbox
+			WHERE id IN (
+			    SELECT id FROM outbox
+			    WHERE published_at IS NOT NULL
+			      AND published_at < now() - make_interval(days => ?)
+			    ORDER BY published_at
+			    LIMIT ?
+			)
+			""";
+
 	private final JdbcTemplate jdbc;
 	private final TransactionTemplate tx;
 	private final OutboxPublisher publisher;
 	private final int batchSize;
 	private final Counter publishedCounter;
 	private final Counter publishFailedCounter;
+
+	@Value("${outbox.cleanup.enabled:true}")
+	private boolean cleanupEnabled = true;
+
+	@Value("${outbox.cleanup.retention-days:7}")
+	private int cleanupRetentionDays = 7;
+
+	@Value("${outbox.cleanup.batch-size:1000}")
+	private int cleanupBatchSize = 1000;
 
 	public OutboxRelay(JdbcTemplate jdbc, TransactionTemplate tx, OutboxPublisher publisher, int batchSize) {
 		this(jdbc, tx, publisher, batchSize, null);
@@ -101,5 +121,37 @@ public class OutboxRelay {
 			}
 		});
 		return published.get();
+	}
+
+	@Scheduled(cron = "${outbox.cleanup.cron:0 15 3 * * *}")
+	void scheduledCleanup() {
+		if (!cleanupEnabled) {
+			return;
+		}
+		try {
+			int totalDeleted = 0;
+			int deleted;
+			do {
+				deleted = cleanupPublished(cleanupRetentionDays, cleanupBatchSize);
+				totalDeleted += deleted;
+			} while (deleted == cleanupBatchSize);
+			if (totalDeleted > 0) {
+				log.info("Cleaned up {} published outbox rows older than {} days", totalDeleted, cleanupRetentionDays);
+			}
+		} catch (RuntimeException e) {
+			log.warn("Scheduled outbox cleanup failed; will retry next run", e);
+		}
+	}
+
+	/** Deletes up to {@code maxRows} published outbox rows older than {@code retentionDays}. */
+	int cleanupPublished(int retentionDays, int maxRows) {
+		if (retentionDays <= 0) {
+			throw new IllegalArgumentException("outbox.cleanup.retention-days must be positive");
+		}
+		if (maxRows <= 0) {
+			throw new IllegalArgumentException("outbox.cleanup.batch-size must be positive");
+		}
+		Integer updated = tx.execute(status -> jdbc.update(DELETE_EXPIRED_PUBLISHED, retentionDays, maxRows));
+		return updated != null ? updated : 0;
 	}
 }
