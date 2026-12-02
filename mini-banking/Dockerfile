@@ -10,7 +10,7 @@ COPY mvnw pom.xml ./
 RUN chmod +x mvnw && ./mvnw -B dependency:go-offline
 
 COPY src src
-RUN ./mvnw -B package -DskipTests -Dasciidoctor.skip=true
+RUN ./mvnw -B -o package -Dmaven.test.skip=true -Dasciidoctor.skip=true
 
 FROM eclipse-temurin:21-jre-alpine AS runtime
 RUN addgroup -g 10001 -S appgroup && \
