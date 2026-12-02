@@ -1,0 +1,251 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1160 692" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="swimlane-transfer-saga-title swimlane-transfer-saga-desc">
+        <title id="swimlane-transfer-saga-title">Transfer Execution, Compensation and Outbox Flow</title>
+        <desc id="swimlane-transfer-saga-desc">Cross-functional swimlane diagram across API Gate, Saga Orchestrator, PostgreSQL 16, and Kafka Projectors showing idempotency lease, two-step clearing debit and credit, compensation on failure, and asynchronous CQRS projection.</desc>
+        <defs>
+          <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
+          </pattern>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+<style><![CDATA[
+  @keyframes flowForward {
+    from { stroke-dashoffset: 28; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes flowAsync {
+    from { stroke-dashoffset: 18; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes focalPulse {
+    0%, 100% { stroke-opacity: 1; }
+    50% { stroke-opacity: 0.45; }
+  }
+  .anim-primary {
+    stroke-dasharray: 9 5;
+    animation: flowForward 1.6s linear infinite;
+  }
+  .anim-async {
+    stroke-dasharray: 5 4;
+    animation: flowAsync 2.2s linear infinite;
+  }
+  .anim-focal {
+    animation: focalPulse 3.2s ease-in-out infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .anim-primary, .anim-async, .anim-focal {
+      animation: none !important;
+    }
+  }
+]]></style>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+        <rect width="100%" height="100%" fill="url(#dots)" opacity="0.55"/>
+
+        <!-- ================================================================
+             SWIMLANES (4 horizontal lanes, x=40..1120)
+             ================================================================ -->
+        <!-- Outer swimlane frame -->
+        <rect x="40" y="48" width="1080" height="544" rx="8" fill="rgba(45,49,66,0.015)" stroke="rgba(45,49,66,0.18)" stroke-width="1"/>
+        <!-- Left header rail divider -->
+        <line x1="176" y1="48" x2="176" y2="592" stroke="rgba(45,49,66,0.18)" stroke-width="1"/>
+
+        <!-- Lane 1: API Gate (y=48..184) -->
+        <rect x="40" y="48" width="136" height="136" fill="rgba(46,90,168,0.04)"/>
+        <text x="108" y="112" fill="#2e5aa8" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CLIENT &amp;</text>
+        <text x="108" y="128" fill="#2e5aa8" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">API GATE</text>
+        <line x1="40" y1="184" x2="1120" y2="184" stroke="rgba(45,49,66,0.14)" stroke-width="1"/>
+
+        <!-- Lane 2: Saga Orchestrator (y=184..332) -->
+        <rect x="40" y="184" width="136" height="148" fill="rgba(191,69,32,0.05)"/>
+        <text x="108" y="254" fill="#bf4520" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">SAGA</text>
+        <text x="108" y="270" fill="#bf4520" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">ENGINE</text>
+        <line x1="40" y1="332" x2="1120" y2="332" stroke="rgba(45,49,66,0.14)" stroke-width="1"/>
+
+        <!-- Lane 3: PostgreSQL 16 (y=332..468) -->
+        <rect x="40" y="332" width="136" height="136" fill="rgba(45,49,66,0.03)"/>
+        <text x="108" y="396" fill="#2d3142" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">POSTGRES</text>
+        <text x="108" y="412" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.10em">ACID STORE</text>
+        <line x1="40" y1="468" x2="1120" y2="468" stroke="rgba(45,49,66,0.14)" stroke-width="1"/>
+
+        <!-- Lane 4: Kafka & Projectors (y=468..592) -->
+        <rect x="40" y="468" width="136" height="124" fill="rgba(79,93,117,0.04)"/>
+        <text x="108" y="526" fill="#4f5d75" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">KAFKA &amp;</text>
+        <text x="108" y="542" fill="#4f5d75" font-size="8.5" font-weight="600" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">PROJECTORS</text>
+
+        <!-- ================================================================
+             CONNECTORS (drawn before boxes)
+             ================================================================ -->
+        <!-- 1. Client (1A: 204..376, y=84..148) -> IdempotencyFilter (1B: 432..616, y=84..148) -->
+        <line x1="376" y1="116" x2="432" y2="116" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)" class="anim-async"/>
+
+        <!-- 2. IdempotencyFilter -> idempotency_keys (3A: 204..376, y=368..432) -->
+        <path d="M 432,136 H 396 Q 388,136 388,144 V 392 Q 388,400 380,400 H 376"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 3. IdempotencyFilter -> Debit Source Saga (2A: 432..616, y=224..288) -->
+        <line x1="524" y1="148" x2="524" y2="224" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+
+        <!-- 4. Debit Source -> events & outbox (3B: 432..616, y=368..432) -->
+        <line x1="524" y1="288" x2="524" y2="368" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+
+        <!-- 5. Debit Source -> Decision Diamond (center 736,256; vertices 736,216 804,256 736,296 668,256) -->
+        <line x1="616" y1="256" x2="668" y2="256" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+
+        <!-- 6. Decision [YES] -> HTTP Response (1C: 912..1092, y=84..148) -->
+        <path d="M 736,216 V 124 Q 736,116 744,116 H 912"
+              fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+
+        <!-- 7. Decision [NO] -> Compensate Source (2B: 912..1092, y=224..288) -->
+        <line x1="804" y1="256" x2="912" y2="256" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 8. Compensate Source -> HTTP Response (200 REVERSED / 202) -->
+        <line x1="1004" y1="224" x2="1004" y2="148" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+
+        <!-- 9. Decision [STATE] -> transfer_saga_state (3C: 652..820, y=368..432) -->
+        <line x1="736" y1="296" x2="736" y2="368" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 10. events & outbox -> OutboxRelay (4A: 432..616, y=500..564) -->
+        <line x1="524" y1="432" x2="524" y2="500" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+
+        <!-- 11. OutboxRelay -> LedgerProjector (4B: 652..820, y=500..564) -->
+        <line x1="616" y1="532" x2="652" y2="532" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+
+        <!-- 12. LedgerProjector -> Query Projections (4C: 912..1092, y=500..564) -->
+        <line x1="820" y1="532" x2="912" y2="532" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+
+        <!-- ARROW LABELS -->
+        <rect x="380" y="96" width="48" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="404" y="105" fill="#2e5aa8" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">JWT</text>
+
+        <rect x="332" y="256" width="52" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="358" y="265" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">LEASE TX</text>
+
+        <rect x="536" y="180" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="574" y="189" fill="#bf4520" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">START SAGA</text>
+
+        <rect x="536" y="324" width="84" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="578" y="333" fill="#bf4520" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">APPEND + TX</text>
+
+        <rect x="752" y="96" width="128" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="816" y="105" fill="#bf4520" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">OK · 200 COMPLETED</text>
+
+        <rect x="816" y="236" width="84" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="858" y="245" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">FAIL / LOCKED</text>
+
+        <rect x="1016" y="180" width="80" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1056" y="189" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">REV / 202</text>
+
+        <rect x="748" y="324" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="786" y="333" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">SAGA STATE</text>
+
+        <rect x="536" y="460" width="88" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="580" y="469" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">POLL UNPUB</text>
+
+        <rect x="832" y="512" width="68" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="866" y="521" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" text-anchor="middle">KAFKA</text>
+
+        <!-- ================================================================
+             NODES (drawn after connectors)
+             ================================================================ -->
+        <!-- 1A: POST /transfers (Start Oval-ish pill) -->
+        <rect x="204" y="84" width="172" height="64" rx="20" fill="#f5f5f5"/>
+        <rect x="204" y="84" width="172" height="64" rx="20" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <text x="290" y="112" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">POST /api/transfers</text>
+        <text x="290" y="128" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">JWT + Idempotency-Key</text>
+
+        <!-- 1B: IdempotencyFilter -->
+        <rect x="432" y="84" width="184" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="432" y="84" width="184" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="440" y="92" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="454" y="101" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">01</text>
+        <text x="524" y="116" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">IdempotencyFilter</text>
+        <text x="524" y="132" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">422 conflict · 503 retry</text>
+
+        <!-- 1C: HTTP Response -->
+        <rect x="912" y="84" width="180" height="64" rx="20" fill="#f5f5f5"/>
+        <rect x="912" y="84" width="180" height="64" rx="20" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1.2" class="anim-focal"/>
+        <text x="1002" y="112" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Client Response</text>
+        <text x="1002" y="128" fill="#bf4520" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">200 OK · 202 · REVERSED</text>
+
+        <!-- 2A: Debit Source -> Clearing (Focal Coral) -->
+        <rect x="432" y="224" width="184" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="432" y="224" width="184" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1.2" class="anim-focal"/>
+        <rect x="440" y="232" width="28" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="454" y="241" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">02</text>
+        <text x="524" y="256" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Debit Source Wallet</text>
+        <text x="524" y="272" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">Policy + TRANSFER_CLEARING</text>
+
+        <!-- Decision Diamond: Credit Destination? -->
+        <polygon points="736,216 804,256 736,296 668,256" fill="#ffffff" stroke="#2d3142" stroke-width="1.2"/>
+        <text x="736" y="252" fill="#2d3142" font-size="10.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Credit</text>
+        <text x="736" y="266" fill="#2d3142" font-size="10.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Dest OK?</text>
+
+        <!-- 2B: Compensate Source -->
+        <rect x="912" y="224" width="180" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="912" y="224" width="180" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="920" y="232" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="934" y="241" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle">03</text>
+        <text x="1002" y="256" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Compensate Source</text>
+        <text x="1002" y="272" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">REVERSING → REVERSED</text>
+
+        <!-- 3A: idempotency_keys -->
+        <rect x="204" y="368" width="172" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="204" y="368" width="172" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="290" y="396" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">idempotency_keys</text>
+        <text x="290" y="412" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">lease_token · hash</text>
+
+        <!-- 3B: events & outbox -->
+        <rect x="432" y="368" width="184" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="432" y="368" width="184" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="524" y="396" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">events + outbox</text>
+        <text x="524" y="412" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">append-only · ACID TX</text>
+
+        <!-- 3C: transfer_saga_state -->
+        <rect x="652" y="368" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="652" y="368" width="168" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="736" y="396" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">transfer_saga_state</text>
+        <text x="736" y="412" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">SagaRecovery 30s cron</text>
+
+        <!-- 4A: OutboxRelay -->
+        <rect x="432" y="500" width="184" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="432" y="500" width="184" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="524" y="528" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">OutboxRelay → Kafka</text>
+        <text x="524" y="544" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">at-least-once publish</text>
+
+        <!-- 4B: LedgerProjector -->
+        <rect x="652" y="500" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="652" y="500" width="168" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="736" y="528" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">LedgerProjector</text>
+        <text x="736" y="544" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">DEBIT == CREDIT</text>
+
+        <!-- 4C: Query Projections -->
+        <rect x="912" y="500" width="180" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="912" y="500" width="180" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="1002" y="528" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Query Projections</text>
+        <text x="1002" y="544" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="middle">balances · tx_history</text>
+
+        <!-- LEGEND STRIP -->
+        <line x1="40" y1="620" x2="1120" y2="620" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="40" y="640" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="40" y="656" width="22" height="12" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <text x="68" y="665" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Start / Response</text>
+
+        <rect x="192" y="656" width="14" height="12" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <text x="212" y="665" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Focal saga core</text>
+
+        <rect x="332" y="656" width="14" height="12" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="352" y="665" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">PostgreSQL table</text>
+
+        <line x1="480" y1="662" x2="508" y2="662" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="516" y="665" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Happy-path write</text>
+
+        <line x1="648" y1="662" x2="676" y2="662" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <text x="684" y="665" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Compensation / state</text>
+
+        <line x1="840" y1="662" x2="868" y2="662" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="876" y="665" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Async Kafka / projection</text>
+      </svg>

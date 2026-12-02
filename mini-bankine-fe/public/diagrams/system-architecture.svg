@@ -1,0 +1,246 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1080 612" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="system-architecture-title system-architecture-desc">
+        <title id="system-architecture-title">Mini-Banking Production Topology</title>
+        <desc id="system-architecture-desc">System architecture showing client requests flowing through the Spring Boot API, Command and Saga engine, PostgreSQL Event Store, Kafka outbox relay, CQRS projectors, and reconciliation jobs.</desc>
+        <defs>
+          <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
+          </pattern>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+<style><![CDATA[
+  @keyframes flowForward {
+    from { stroke-dashoffset: 28; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes flowAsync {
+    from { stroke-dashoffset: 18; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes focalPulse {
+    0%, 100% { stroke-opacity: 1; }
+    50% { stroke-opacity: 0.45; }
+  }
+  .anim-primary {
+    stroke-dasharray: 9 5;
+    animation: flowForward 1.6s linear infinite;
+  }
+  .anim-async {
+    stroke-dasharray: 5 4;
+    animation: flowAsync 2.2s linear infinite;
+  }
+  .anim-focal {
+    animation: focalPulse 3.2s ease-in-out infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .anim-primary, .anim-async, .anim-focal {
+      animation: none !important;
+    }
+  }
+]]></style>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+        <rect width="100%" height="100%" fill="url(#dots)" opacity="0.55"/>
+
+        <!-- ZONES (drawn before arrows and nodes) -->
+        <!-- Zone 1: Spring Boot Core Application -->
+        <rect x="244" y="64" width="444" height="444" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="260" y="68" width="184" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="352" y="77" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">SPRING BOOT 4 · JAVA 21</text>
+
+        <!-- Zone 2: Data & Event Pipeline -->
+        <rect x="748" y="64" width="292" height="444" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="764" y="68" width="164" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="846" y="77" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">DATA &amp; EVENT PIPELINE</text>
+
+        <!-- ARROWS (drawn before node boxes) -->
+        <!-- 1. Client -> API & Idempotency (HTTPS/JWT) -->
+        <line x1="188" y1="156" x2="268" y2="156" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)" class="anim-async"/>
+
+        <!-- 2. API & Idempotency -> Keycloak / IdP (JWKS) -->
+        <path d="M 268,180 H 228 Q 220,180 220,188 V 300 Q 220,308 212,308 H 188"
+              fill="none" stroke="#2e5aa8" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow-link)" class="anim-async"/>
+
+        <!-- 3. API & Idempotency -> Command & Saga (primary write flow) -->
+        <line x1="436" y1="168" x2="500" y2="168" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+
+        <!-- 4. API & Idempotency -> Query & Admin API -->
+        <line x1="352" y1="200" x2="352" y2="276" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 5. Command & Saga -> PostgreSQL 16 (primary event store write) -->
+        <line x1="668" y1="156" x2="772" y2="156" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+
+        <!-- 6. Command & Saga -> Mock Bank (bank API call, drops to y=380 then left to Mock Bank top) -->
+        <path d="M 584,200 V 372 Q 584,380 576,380 H 122 Q 114,380 114,388 V 420"
+              fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)" class="anim-async"/>
+
+        <!-- 7. Query & Admin API -> PostgreSQL 16 (with horizontal hop over x=584 at y=308) -->
+        <path d="M 436,308 H 576 a 8,8 0 0,1 16,0 H 704 Q 712,308 712,300 V 180 Q 712,172 720,172 H 772"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 8. Reconciliation -> Mock Bank (bank sweep) -->
+        <line x1="500" y1="452" x2="188" y2="452" stroke="#2e5aa8" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow-link)" class="anim-async"/>
+
+        <!-- 9. Reconciliation -> PostgreSQL 16 (verify invariants & write issues) -->
+        <path d="M 668,452 H 724 Q 732,452 732,444 V 196 Q 732,188 740,188 H 772"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 10. PostgreSQL 16 -> Kafka (KRaft) (Outbox Relay async) -->
+        <line x1="856" y1="200" x2="856" y2="276" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+
+        <!-- 11. Kafka (KRaft) -> Projectors (Consume events async) -->
+        <line x1="856" y1="340" x2="856" y2="420" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+
+        <!-- 12. Projectors -> PostgreSQL 16 (Upsert Ledger & Query read models) -->
+        <path d="M 940,452 H 1004 Q 1012,452 1012,444 V 176 Q 1012,168 1004,168 H 940"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- ARROW LABELS (opaque paper masks, 6-10px gap from stroke) -->
+        <rect x="196" y="136" width="64" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="228" y="145" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">HTTPS · JWT</text>
+
+        <rect x="196" y="232" width="48" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="220" y="241" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">JWKS</text>
+
+        <rect x="440" y="148" width="56" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="468" y="157" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">COMMANDS</text>
+
+        <rect x="364" y="232" width="44" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="386" y="241" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">READS</text>
+
+        <rect x="680" y="136" width="80" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="720" y="145" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">EVENTS · TX</text>
+
+        <rect x="308" y="360" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="346" y="369" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">BANK CALLS</text>
+
+        <rect x="620" y="288" width="72" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="656" y="297" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">READ MODELS</text>
+
+        <rect x="308" y="432" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="346" y="441" fill="#2e5aa8" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">BANK SWEEP</text>
+
+        <rect x="692" y="376" width="76" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="730" y="385" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">AUDIT · SQL</text>
+
+        <rect x="868" y="232" width="84" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="910" y="241" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">OUTBOX RELAY</text>
+
+        <rect x="868" y="376" width="64" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="900" y="385" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">CONSUME</text>
+
+        <rect x="976" y="304" width="64" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1008" y="313" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">PROJECT</text>
+
+        <!-- NODES (drawn after arrows) -->
+        <!-- Node 1: Client -->
+        <rect x="40" y="136" width="148" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="136" width="148" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="144" width="28" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="62" y="153" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">EXT</text>
+        <text x="114" y="172" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Web / API Client</text>
+        <text x="114" y="188" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Next.js · REST</text>
+
+        <!-- Node 2: Keycloak / IdP -->
+        <rect x="40" y="276" width="148" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="276" width="148" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="284" width="32" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="64" y="293" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">OIDC</text>
+        <text x="114" y="312" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Keycloak / IdP</text>
+        <text x="114" y="328" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">JWT aud · roles</text>
+
+        <!-- Node 3: Mock Bank Gateway -->
+        <rect x="40" y="420" width="148" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="40" y="420" width="148" height="64" rx="6" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <rect x="48" y="428" width="32" height="12" rx="2" fill="transparent" stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>
+        <text x="64" y="437" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BANK</text>
+        <text x="114" y="456" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Bank Gateway</text>
+        <text x="114" y="472" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Deposit · Payout</text>
+
+        <!-- Node 4: API & Idempotency Gate -->
+        <rect x="268" y="136" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="268" y="136" width="168" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="276" y="144" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="292" y="153" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">GATE</text>
+        <text x="352" y="172" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">API &amp; Idempotency</text>
+        <text x="352" y="188" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">RBAC · Lease Filter</text>
+
+        <!-- Node 5: Command & Saga Core (Focal Coral #1) -->
+        <rect x="500" y="136" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="500" y="136" width="168" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1.2" class="anim-focal"/>
+        <rect x="508" y="144" width="32" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="524" y="153" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CORE</text>
+        <text x="584" y="172" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Command &amp; Saga</text>
+        <text x="584" y="188" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Wallet · Cash · Transfer</text>
+
+        <!-- Node 6: Query & Admin API -->
+        <rect x="268" y="276" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="268" y="276" width="168" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="276" y="284" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="292" y="293" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">READ</text>
+        <text x="352" y="312" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Query &amp; Admin API</text>
+        <text x="352" y="328" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Balances · Reports</text>
+
+        <!-- Node 7: Reconciliation Scheduler -->
+        <rect x="500" y="420" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="500" y="420" width="168" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="508" y="428" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="524" y="437" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">CRON</text>
+        <text x="584" y="456" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Reconciliation</text>
+        <text x="584" y="472" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Internal · Bank · Saga</text>
+
+        <!-- Node 8: PostgreSQL 16 (Focal Coral #2) -->
+        <rect x="772" y="136" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="772" y="136" width="168" height="64" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1.2" class="anim-focal"/>
+        <rect x="780" y="144" width="28" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="794" y="153" fill="#bf4520" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">DB</text>
+        <text x="856" y="172" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">PostgreSQL 16</text>
+        <text x="856" y="188" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Events · Outbox · Views</text>
+
+        <!-- Node 9: Kafka (KRaft) -->
+        <rect x="772" y="276" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="772" y="276" width="168" height="64" rx="6" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="780" y="284" width="28" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="794" y="293" fill="#4f5d75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">MQ</text>
+        <text x="856" y="312" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Apache Kafka</text>
+        <text x="856" y="328" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">KRaft · Domain Events</text>
+
+        <!-- Node 10: CQRS & Ledger Projectors -->
+        <rect x="772" y="420" width="168" height="64" rx="6" fill="#f5f5f5"/>
+        <rect x="772" y="420" width="168" height="64" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="780" y="428" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.35)" stroke-width="0.8"/>
+        <text x="796" y="437" fill="#2d3142" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">PROJ</text>
+        <text x="856" y="456" fill="#2d3142" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">CQRS Projectors</text>
+        <text x="856" y="472" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Ledger · Wallet · History</text>
+
+        <!-- LEGEND STRIP -->
+        <line x1="40" y1="536" x2="1040" y2="536" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="40" y="556" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="40" y="572" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <text x="60" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Focal write core</text>
+
+        <rect x="176" y="572" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="196" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Spring service</text>
+
+        <rect x="308" y="572" width="14" height="10" rx="2" fill="rgba(45,49,66,0.05)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="328" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Message broker</text>
+
+        <rect x="444" y="572" width="14" height="10" rx="2" fill="rgba(79,93,117,0.10)" stroke="#5a6580" stroke-width="1"/>
+        <text x="464" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">External / client</text>
+
+        <line x1="584" y1="577" x2="612" y2="577" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+        <text x="620" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Primary write</text>
+
+        <line x1="720" y1="577" x2="748" y2="577" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <text x="756" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">HTTP / bank API</text>
+
+        <line x1="872" y1="577" x2="900" y2="577" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+        <text x="908" y="580" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Async / sweep</text>
+      </svg>

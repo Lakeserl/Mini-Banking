@@ -1,0 +1,366 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg viewBox="0 0 1200 792" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="mini-banking-erd-title mini-banking-erd-desc">
+        <title id="mini-banking-erd-title">Mini-Banking Entity Relationship Model</title>
+        <desc id="mini-banking-erd-desc">Entity-relationship diagram of Mini-Banking PostgreSQL tables grouped into Event Store and Outbox, Operational State and Guards, and CQRS and Double-Entry Ledger Projections.</desc>
+        <defs>
+          <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="0.9" fill="rgba(45,49,66,0.10)"/>
+          </pattern>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+        </defs>
+<style><![CDATA[
+  @keyframes flowForward {
+    from { stroke-dashoffset: 28; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes flowAsync {
+    from { stroke-dashoffset: 18; }
+    to { stroke-dashoffset: 0; }
+  }
+  @keyframes focalPulse {
+    0%, 100% { stroke-opacity: 1; }
+    50% { stroke-opacity: 0.45; }
+  }
+  .anim-primary {
+    stroke-dasharray: 9 5;
+    animation: flowForward 1.6s linear infinite;
+  }
+  .anim-async {
+    stroke-dasharray: 5 4;
+    animation: flowAsync 2.2s linear infinite;
+  }
+  .anim-focal {
+    animation: focalPulse 3.2s ease-in-out infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .anim-primary, .anim-async, .anim-focal {
+      animation: none !important;
+    }
+  }
+]]></style>
+
+        <rect width="100%" height="100%" fill="#f5f5f5"/>
+        <rect width="100%" height="100%" fill="url(#dots)" opacity="0.55"/>
+
+        <!-- ZONES (3 flat zones, drawn before connectors and entities) -->
+        <!-- Zone 1: Event Store & Outbox -->
+        <rect x="36" y="48" width="800" height="248" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="52" y="52" width="188" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="146" y="61" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">EVENT STORE &amp; OUTBOX (WRITE)</text>
+
+        <!-- Zone 2: Operational State & Guards -->
+        <rect x="36" y="316" width="800" height="392" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="52" y="320" width="204" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="154" y="329" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">OPERATIONAL STATE &amp; GUARDS</text>
+
+        <!-- Zone 3: CQRS & Ledger Read Models -->
+        <rect x="876" y="48" width="288" height="660" rx="8"
+              fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="892" y="52" width="212" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="998" y="61" fill="#5a6580" font-size="7" font-family="'Geist Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">CQRS &amp; LEDGER PROJECTIONS</text>
+
+        <!-- RELATIONSHIP LINES (drawn before entities) -->
+        <!-- 1. events -> snapshots (1 : 0..1) -->
+        <line x1="316" y1="156" x2="268" y2="156" stroke="#4f5d75" stroke-width="1.2"/>
+        <!-- 2. events -> outbox (1 : 1, primary coral) -->
+        <line x1="548" y1="156" x2="596" y2="156" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)" class="anim-primary"/>
+        <!-- 3. outbox -> CQRS projections (async Kafka projection fan-in to wallet_balances) -->
+        <line x1="816" y1="156" x2="896" y2="156" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3" marker-end="url(#arrow)" class="anim-async"/>
+        <!-- 4. deposit_bank_references -> mock_bank_transactions (1 : 0..1 via bank_reference) -->
+        <line x1="548" y1="424" x2="596" y2="424" stroke="#4f5d75" stroke-width="1.2"/>
+        <!-- 5. wallet_balances -> transaction_history (1 : N vertical) -->
+        <line x1="1020" y1="224" x2="1020" y2="276" stroke="#4f5d75" stroke-width="1.2"/>
+        <!-- 6. transaction_history -> ledger_entries (1 : N vertical) -->
+        <line x1="1020" y1="436" x2="1020" y2="488" stroke="#4f5d75" stroke-width="1.2"/>
+        <!-- 7. ledger_entries -> daily_reports (1 : N vertical) -->
+        <line x1="1020" y1="628" x2="1020" y2="644" stroke="#4f5d75" stroke-width="1.2" stroke-dasharray="4,3"/>
+
+        <!-- CARDINALITY & RELATIONSHIP LABELS -->
+        <!-- events <-> snapshots -->
+        <rect x="296" y="136" width="14" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="303" y="145" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" font-weight="600">N</text>
+        <rect x="272" y="164" width="22" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="283" y="173" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" font-weight="600">0..1</text>
+
+        <!-- events -> outbox -->
+        <rect x="556" y="136" width="32" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="572" y="145" fill="#bf4520" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" font-weight="600">1:1</text>
+
+        <!-- outbox -> projections -->
+        <rect x="828" y="136" width="56" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="856" y="145" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">KAFKA</text>
+
+        <!-- deposit_bank_references -> mock_bank_transactions -->
+        <rect x="554" y="404" width="36" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="572" y="413" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" font-weight="600">1:0..1</text>
+
+        <!-- wallet_balances -> transaction_history -->
+        <rect x="1032" y="244" width="36" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1050" y="253" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" font-weight="600">1 : N</text>
+
+        <!-- transaction_history -> ledger_entries -->
+        <rect x="1032" y="456" width="36" height="12" rx="2" fill="#f5f5f5"/>
+        <text x="1050" y="465" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" font-weight="600">1 : N</text>
+
+        <!-- ================================================================
+             ZONE 1 ENTITIES: snapshots · events (FOCAL) · outbox
+             ================================================================ -->
+        <!-- Entity: snapshots -->
+        <rect x="56" y="84" width="212" height="148" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="56" y="84" width="212" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="56" y="112" width="212" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="56" y1="120" x2="268" y2="120" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="68" y="98" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">CACHE</text>
+        <text x="68" y="113" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">snapshots</text>
+        <text x="68" y="138" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># aggregate_id</text>
+        <text x="256" y="138" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="68" y="156" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ last_event_id</text>
+        <text x="256" y="156" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="68" y="174" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">version</text>
+        <text x="256" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint</text>
+        <text x="68" y="192" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">state_hash</text>
+        <text x="256" y="192" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">sha256</text>
+        <text x="68" y="210" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">state</text>
+        <text x="256" y="210" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">jsonb</text>
+
+        <!-- Entity: events (FOCAL CORAL #1) -->
+        <rect x="316" y="84" width="232" height="192" rx="6" fill="rgba(191,69,32,0.04)" stroke="#bf4520" stroke-width="1.2" class="anim-focal"/>
+        <rect x="316" y="84" width="232" height="36" rx="6" fill="rgba(191,69,32,0.10)"/>
+        <rect x="316" y="112" width="232" height="8" fill="rgba(191,69,32,0.10)"/>
+        <line x1="316" y1="120" x2="548" y2="120" stroke="rgba(191,69,32,0.40)" stroke-width="1"/>
+        <text x="328" y="98" fill="#bf4520" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">APPEND-ONLY · SOURCE OF TRUTH</text>
+        <text x="328" y="113" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">events</text>
+        <text x="328" y="138" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># event_id</text>
+        <text x="536" y="138" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="328" y="156" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">global_seq</text>
+        <text x="536" y="156" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigserial UQ</text>
+        <text x="328" y="174" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">aggregate_id</text>
+        <text x="536" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid · UQ(ver)</text>
+        <text x="328" y="192" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">aggregate_type</text>
+        <text x="536" y="192" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">varchar(50)</text>
+        <text x="328" y="210" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">version</text>
+        <text x="536" y="210" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint &gt;= 1</text>
+        <text x="328" y="228" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">event_type</text>
+        <text x="536" y="228" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">varchar(100)</text>
+        <text x="328" y="246" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">payload</text>
+        <text x="536" y="246" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">jsonb</text>
+        <text x="328" y="264" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace">trigger: no UPDATE/DELETE</text>
+
+        <!-- Entity: outbox -->
+        <rect x="596" y="84" width="220" height="148" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="596" y="84" width="220" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="596" y="112" width="220" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="596" y1="120" x2="816" y2="120" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="608" y="98" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">RELAY QUEUE</text>
+        <text x="608" y="113" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">outbox</text>
+        <text x="608" y="138" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># id</text>
+        <text x="804" y="138" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigserial</text>
+        <text x="608" y="156" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ event_id</text>
+        <text x="804" y="156" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid UQ</text>
+        <text x="608" y="174" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">aggregate_id</text>
+        <text x="804" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="608" y="192" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">aggregate_version</text>
+        <text x="804" y="192" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint</text>
+        <text x="608" y="210" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">published_at</text>
+        <text x="804" y="210" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">timestamptz</text>
+
+        <!-- ================================================================
+             ZONE 2 ENTITIES: transfer_saga_state · deposit_bank_references · mock_bank_transactions
+                              idempotency_keys · reconciliation_issues · daily_reports / processed_events
+             ================================================================ -->
+        <!-- Entity: transfer_saga_state (FOCAL CORAL #2) -->
+        <rect x="56" y="348" width="212" height="176" rx="6" fill="rgba(191,69,32,0.04)" stroke="#bf4520" stroke-width="1.2" class="anim-focal"/>
+        <rect x="56" y="348" width="212" height="36" rx="6" fill="rgba(191,69,32,0.10)"/>
+        <rect x="56" y="376" width="212" height="8" fill="rgba(191,69,32,0.10)"/>
+        <line x1="56" y1="384" x2="268" y2="384" stroke="rgba(191,69,32,0.40)" stroke-width="1"/>
+        <text x="68" y="362" fill="#bf4520" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">SAGA ORCHESTRATION</text>
+        <text x="68" y="377" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">transfer_saga_state</text>
+        <text x="68" y="402" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># transfer_id</text>
+        <text x="256" y="402" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="68" y="420" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ source_wallet_id</text>
+        <text x="256" y="420" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="68" y="438" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ dest_wallet_id</text>
+        <text x="256" y="438" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="68" y="456" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">transfer_type</text>
+        <text x="256" y="456" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">STD|REFUND</text>
+        <text x="68" y="474" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">status</text>
+        <text x="256" y="474" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">6 states</text>
+        <text x="68" y="492" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">amount · retry_count</text>
+        <text x="256" y="492" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint · int</text>
+        <text x="68" y="510" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace">UQ active original_tx</text>
+
+        <!-- Entity: deposit_bank_references -->
+        <rect x="316" y="348" width="232" height="140" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="316" y="348" width="232" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="316" y="376" width="232" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="316" y1="384" x2="548" y2="384" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="328" y="362" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">UNIQUENESS GUARD</text>
+        <text x="328" y="377" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">deposit_bank_references</text>
+        <text x="328" y="402" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># deposit_id</text>
+        <text x="536" y="402" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="328" y="420" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">bank_reference</text>
+        <text x="536" y="420" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">text · UQ</text>
+        <text x="328" y="438" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ wallet_id</text>
+        <text x="536" y="438" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="328" y="456" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">amount · currency</text>
+        <text x="536" y="456" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint · VND</text>
+        <text x="328" y="474" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace">UQ UPPER(bank_reference)</text>
+
+        <!-- Entity: mock_bank_transactions -->
+        <rect x="596" y="348" width="220" height="156" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="596" y="348" width="220" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="596" y="376" width="220" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="596" y1="384" x2="816" y2="384" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="608" y="362" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">PROD BANK LEDGER</text>
+        <text x="608" y="377" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">mock_bank_transactions</text>
+        <text x="608" y="402" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># bank_reference</text>
+        <text x="804" y="402" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">varchar(120)</text>
+        <text x="608" y="420" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">tx_type</text>
+        <text x="804" y="420" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">DEP|PAYOUT</text>
+        <text x="608" y="438" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ transaction_id</text>
+        <text x="804" y="438" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="608" y="456" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">amount · status</text>
+        <text x="804" y="456" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">OK|REJ|TMO</text>
+        <text x="608" y="474" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">recorded_at</text>
+        <text x="804" y="474" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">timestamptz</text>
+        <text x="608" y="492" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace">UQ payout transaction_id</text>
+
+        <!-- Entity: idempotency_keys -->
+        <rect x="56" y="548" width="212" height="140" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="56" y="548" width="212" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="56" y="576" width="212" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="56" y1="584" x2="268" y2="584" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="68" y="562" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">API LEASE</text>
+        <text x="68" y="577" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">idempotency_keys</text>
+        <text x="68" y="602" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># user_id · key</text>
+        <text x="256" y="602" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid·v100</text>
+        <text x="68" y="620" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">request_hash</text>
+        <text x="256" y="620" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">char(64)</text>
+        <text x="68" y="638" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">status</text>
+        <text x="256" y="638" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">4 states</text>
+        <text x="68" y="656" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">lease_token</text>
+        <text x="256" y="656" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="68" y="674" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">expires_at</text>
+        <text x="256" y="674" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">timestamptz</text>
+
+        <!-- Entity: reconciliation_issues -->
+        <rect x="316" y="548" width="232" height="140" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="316" y="548" width="232" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="316" y="576" width="232" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="316" y1="584" x2="548" y2="584" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="328" y="562" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">AUDIT ALERTS</text>
+        <text x="328" y="577" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">reconciliation_issues</text>
+        <text x="328" y="602" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># id</text>
+        <text x="536" y="602" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigserial</text>
+        <text x="328" y="620" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">issue_type</text>
+        <text x="536" y="620" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">4 types</text>
+        <text x="328" y="638" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">dedupe_key</text>
+        <text x="536" y="638" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">UQ (OPEN)</text>
+        <text x="328" y="656" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">status · resolved_by</text>
+        <text x="536" y="656" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">varchar(255)</text>
+        <text x="328" y="674" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">details</text>
+        <text x="536" y="674" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">jsonb</text>
+
+        <!-- Entity: processed_events -->
+        <rect x="596" y="548" width="220" height="140" rx="6" fill="rgba(45,49,66,0.03)" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+        <rect x="596" y="548" width="220" height="36" rx="6" fill="rgba(45,49,66,0.05)"/>
+        <rect x="596" y="576" width="220" height="8" fill="rgba(45,49,66,0.05)"/>
+        <line x1="596" y1="584" x2="816" y2="584" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="608" y="562" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">CONSUMER DEDUP</text>
+        <text x="608" y="577" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">processed_events</text>
+        <text x="608" y="602" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># consumer_group</text>
+        <text x="804" y="602" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">varchar(50)</text>
+        <text x="608" y="620" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># → event_id</text>
+        <text x="804" y="620" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="608" y="638" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">processed_at</text>
+        <text x="804" y="638" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">timestamptz</text>
+        <text x="608" y="664" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace">guards ledger &amp; query</text>
+
+        <!-- ================================================================
+             ZONE 3 ENTITIES: wallet_balances · transaction_history · ledger_entries · daily_reports
+             ================================================================ -->
+        <!-- Entity: wallet_balances -->
+        <rect x="896" y="84" width="248" height="140" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="896" y="84" width="248" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="896" y="112" width="248" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="896" y1="120" x2="1144" y2="120" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="908" y="98" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">READ MODEL</text>
+        <text x="908" y="113" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">wallet_balances</text>
+        <text x="908" y="138" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># wallet_id</text>
+        <text x="1132" y="138" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="908" y="156" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">owner_id</text>
+        <text x="1132" y="156" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="908" y="174" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">balance · currency</text>
+        <text x="1132" y="174" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint &gt;= 0</text>
+        <text x="908" y="192" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">status</text>
+        <text x="1132" y="192" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">ACT|LOCKED</text>
+        <text x="908" y="210" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">aggregate_version</text>
+        <text x="1132" y="210" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint &gt;= 1</text>
+
+        <!-- Entity: transaction_history -->
+        <rect x="896" y="276" width="248" height="160" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="896" y="276" width="248" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="896" y="304" width="248" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="896" y1="312" x2="1144" y2="312" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="908" y="290" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">READ MODEL</text>
+        <text x="908" y="305" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">transaction_history</text>
+        <text x="908" y="330" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># id</text>
+        <text x="1132" y="330" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigserial</text>
+        <text x="908" y="348" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ transaction_id</text>
+        <text x="1132" y="348" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid · UQ</text>
+        <text x="908" y="366" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ wallet_id</text>
+        <text x="1132" y="366" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="908" y="384" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">tx_type · direction</text>
+        <text x="1132" y="384" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">IN|OUT</text>
+        <text x="908" y="402" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">amount · status</text>
+        <text x="1132" y="402" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint</text>
+        <text x="908" y="420" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">bank_reference</text>
+        <text x="1132" y="420" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">text</text>
+
+        <!-- Entity: ledger_entries -->
+        <rect x="896" y="488" width="248" height="140" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="896" y="488" width="248" height="36" rx="6" fill="rgba(45,49,66,0.04)"/>
+        <rect x="896" y="516" width="248" height="8" fill="rgba(45,49,66,0.04)"/>
+        <line x1="896" y1="524" x2="1144" y2="524" stroke="rgba(45,49,66,0.22)" stroke-width="1"/>
+        <text x="908" y="502" fill="#4f5d75" font-size="7.5" font-family="'Geist Mono', monospace" letter-spacing="0.12em">DOUBLE-ENTRY</text>
+        <text x="908" y="517" fill="#2d3142" font-size="12.5" font-weight="600" font-family="'Geist', sans-serif">ledger_entries</text>
+        <text x="908" y="542" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace"># id</text>
+        <text x="1132" y="542" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigserial</text>
+        <text x="908" y="560" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">→ event_id · type</text>
+        <text x="1132" y="560" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">UQ DR|CR</text>
+        <text x="908" y="578" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">transaction_id</text>
+        <text x="1132" y="578" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">uuid</text>
+        <text x="908" y="596" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">account_id · type</text>
+        <text x="1132" y="596" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">WAL|SET|CLR</text>
+        <text x="908" y="614" fill="#2d3142" font-size="9.5" font-family="'Geist Mono', monospace">amount</text>
+        <text x="1132" y="614" fill="#4f5d75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="end">bigint &gt; 0</text>
+
+        <!-- Entity: daily_reports (compact summary strip inside Zone 3) -->
+        <rect x="896" y="644" width="248" height="48" rx="6" fill="rgba(45,49,66,0.03)" stroke="#4f5d75" stroke-width="1"/>
+        <text x="908" y="662" fill="#2d3142" font-size="11.5" font-weight="600" font-family="'Geist', sans-serif">daily_reports</text>
+        <text x="1132" y="662" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace" text-anchor="end">PK(date,ccy)</text>
+        <text x="908" y="680" fill="#4f5d75" font-size="8.5" font-family="'Geist Mono', monospace">numeric(38,0) totals · tx_count</text>
+
+        <!-- LEGEND STRIP -->
+        <line x1="36" y1="732" x2="1164" y2="732" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="36" y="752" fill="#4f5d75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.18em">LEGEND</text>
+
+        <rect x="36" y="764" width="14" height="10" rx="2" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <text x="56" y="772" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Core aggregate / saga</text>
+
+        <rect x="200" y="764" width="14" height="10" rx="2" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <text x="220" y="772" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Table / read model</text>
+
+        <rect x="348" y="764" width="14" height="10" rx="2" fill="rgba(45,49,66,0.03)" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="368" y="772" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Dedup / aggregate view</text>
+
+        <text x="536" y="772" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace"># Primary Key</text>
+        <text x="660" y="772" fill="#2d3142" font-size="9" font-family="'Geist Mono', monospace">→ Logical FK</text>
+        <text x="780" y="772" fill="#4f5d75" font-size="8.5" font-family="'Geist', sans-serif">Logical refs preserve Event Sourcing decoupling across aggregates</text>
+      </svg>
