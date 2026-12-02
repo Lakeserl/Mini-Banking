@@ -211,5 +211,11 @@ class TransferApiIntegrationTest {
 						.header("Idempotency-Key", "bob-refund-duplicate"))
 				.andExpect(status().isConflict())
 				.andExpect(jsonPath("$.error").value("INVALID_TRANSFER_STATE"));
+
+		// 9. Passing a Wallet UUID to GET /api/transfers/{id} returns 404 (no 500 cross-aggregate oracle)
+		mockMvc.perform(get("/api/transfers/{id}", aliceWalletId)
+						.header(HttpHeaders.AUTHORIZATION, bobToken))
+				.andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.error").value("TRANSFER_NOT_FOUND"));
 	}
 }

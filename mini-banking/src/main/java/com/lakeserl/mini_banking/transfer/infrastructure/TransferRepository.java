@@ -24,7 +24,7 @@ public class TransferRepository {
 
 	public Optional<Transfer> load(UUID transferId) {
 		Objects.requireNonNull(transferId, "transferId must not be null");
-		List<StoredEvent> events = eventStore.load(transferId, 0);
+		List<StoredEvent> events = eventStore.load(transferId, AGGREGATE_TYPE, 0);
 		if (events.isEmpty()) {
 			return Optional.empty();
 		}

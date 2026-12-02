@@ -24,7 +24,7 @@ public class DepositRepository {
 
 	public Optional<Deposit> load(UUID depositId) {
 		Objects.requireNonNull(depositId, "depositId must not be null");
-		List<StoredEvent> events = eventStore.load(depositId, 0);
+		List<StoredEvent> events = eventStore.load(depositId, AGGREGATE_TYPE, 0);
 		if (events.isEmpty()) {
 			return Optional.empty();
 		}

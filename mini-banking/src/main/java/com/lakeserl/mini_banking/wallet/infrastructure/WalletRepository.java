@@ -101,7 +101,7 @@ public class WalletRepository {
 			}
 		}
 
-		List<StoredEvent> tail = eventStore.load(walletId, fromVersion);
+		List<StoredEvent> tail = eventStore.load(walletId, AGGREGATE_TYPE, fromVersion);
 
 		if (wallet == null) {
 			if (tail.isEmpty()) {

@@ -193,4 +193,13 @@ class PostgresEventStoreTest {
 		assertThat(found.version()).isEqualTo(1);
 		assertThat(found.event()).isEqualTo(event.event());
 	}
+
+	@Test
+	void loadByAggregateTypeExcludesEventsOfOtherTypes() {
+		UUID walletId = UUID.randomUUID();
+		store.append(walletId, "Wallet", 0, List.of(opened(walletId)));
+
+		assertThat(store.load(walletId, "Wallet", 0)).hasSize(1);
+		assertThat(store.load(walletId, "Transfer", 0)).isEmpty();
+	}
 }

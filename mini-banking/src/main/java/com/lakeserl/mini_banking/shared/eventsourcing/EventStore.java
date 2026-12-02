@@ -1,6 +1,7 @@
 package com.lakeserl.mini_banking.shared.eventsourcing;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -18,6 +19,15 @@ public interface EventStore {
 
 	/** Events with version greater than {@code afterVersion}, ordered by version. */
 	List<StoredEvent> load(UUID aggregateId, long afterVersion);
+
+	/**
+	 * Events for {@code aggregateId} matching {@code aggregateType} with version greater than {@code afterVersion},
+	 * ordered by version.
+	 */
+	default List<StoredEvent> load(UUID aggregateId, String aggregateType, long afterVersion) {
+		Objects.requireNonNull(aggregateType, "aggregateType must not be null");
+		return load(aggregateId, afterVersion);
+	}
 
 	boolean contains(UUID eventId);
 

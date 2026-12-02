@@ -147,6 +147,22 @@ public class PostgresEventStore implements EventStore {
 	}
 
 	@Override
+	public List<StoredEvent> load(UUID aggregateId, String aggregateType, long afterVersion) {
+		Objects.requireNonNull(aggregateId, "aggregateId must not be null");
+		Objects.requireNonNull(aggregateType, "aggregateType must not be null");
+		if (aggregateType.isBlank()) {
+			throw new IllegalArgumentException("aggregateType must not be blank");
+		}
+		if (afterVersion < 0) {
+			throw new IllegalArgumentException("afterVersion must not be negative");
+		}
+		return jdbc.query(
+				"SELECT " + SELECT_COLUMNS
+						+ " FROM events WHERE aggregate_id = ? AND aggregate_type = ? AND version > ? ORDER BY version",
+				storedEventRowMapper, aggregateId, aggregateType, afterVersion);
+	}
+
+	@Override
 	public boolean contains(UUID eventId) {
 		Objects.requireNonNull(eventId, "eventId must not be null");
 		Boolean exists = jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM events WHERE event_id = ?)",

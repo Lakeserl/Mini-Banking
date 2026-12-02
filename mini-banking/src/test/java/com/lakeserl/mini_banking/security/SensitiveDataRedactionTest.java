@@ -239,7 +239,7 @@ class SensitiveDataRedactionTest {
 		StoredEvent openEvent = new StoredEvent(lastEventId, walletId, "Wallet", 1L, "WalletOpened", 1,
 				Instant.now(), walletId, null, new WalletOpened(walletId, ownerId, Currency.VND));
 		when(eventStore.findEvent(lastEventId)).thenReturn(Optional.of(openEvent));
-		when(eventStore.load(walletId, 0L)).thenReturn(List.of(openEvent));
+		when(eventStore.load(walletId, "Wallet", 0L)).thenReturn(List.of(openEvent));
 
 		Logger logger = (Logger) LoggerFactory.getLogger(WalletRepository.class);
 		ListAppender<ILoggingEvent> appender = new ListAppender<>();

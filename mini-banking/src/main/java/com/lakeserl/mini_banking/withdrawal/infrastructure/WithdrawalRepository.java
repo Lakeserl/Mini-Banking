@@ -24,7 +24,7 @@ public class WithdrawalRepository {
 
 	public Optional<Withdrawal> load(UUID withdrawalId) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
-		List<StoredEvent> events = eventStore.load(withdrawalId, 0);
+		List<StoredEvent> events = eventStore.load(withdrawalId, AGGREGATE_TYPE, 0);
 		if (events.isEmpty()) {
 			return Optional.empty();
 		}
