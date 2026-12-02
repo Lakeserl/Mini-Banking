@@ -77,6 +77,7 @@ public class TransferSagaOrchestrator {
 	private final long backoffMinMs;
 	private final long backoffMaxMs;
 	private final ReentrantLock[] transferLocks;
+	private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
 	public TransferSagaOrchestrator(TransferRepository transferRepository,
 			TransferSagaStateStore sagaStateStore,
@@ -85,7 +86,21 @@ public class TransferSagaOrchestrator {
 			EventStore eventStore,
 			TransactionTemplate tx) {
 		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
-				DEFAULT_MAX_CONTENTION_RETRIES, DEFAULT_CONTENTION_BACKOFF_MIN_MS, DEFAULT_CONTENTION_BACKOFF_MAX_MS);
+				DEFAULT_MAX_CONTENTION_RETRIES, DEFAULT_CONTENTION_BACKOFF_MIN_MS, DEFAULT_CONTENTION_BACKOFF_MAX_MS,
+				null);
+	}
+
+	public TransferSagaOrchestrator(TransferRepository transferRepository,
+			TransferSagaStateStore sagaStateStore,
+			WalletRepository walletRepository,
+			WalletCommandHandler walletCommandHandler,
+			EventStore eventStore,
+			TransactionTemplate tx,
+			int maxContentionRetries,
+			long backoffMinMs,
+			long backoffMaxMs) {
+		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
+				maxContentionRetries, backoffMinMs, backoffMaxMs, null);
 	}
 
 	@Autowired
@@ -97,7 +112,8 @@ public class TransferSagaOrchestrator {
 			TransactionTemplate tx,
 			@Value("${transfer.orchestrator.max-contention-retries:12}") int maxContentionRetries,
 			@Value("${transfer.orchestrator.contention-backoff-min-ms:5}") long backoffMinMs,
-			@Value("${transfer.orchestrator.contention-backoff-max-ms:25}") long backoffMaxMs) {
+			@Value("${transfer.orchestrator.contention-backoff-max-ms:25}") long backoffMaxMs,
+			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
 		this.transferRepository = Objects.requireNonNull(transferRepository, "transferRepository must not be null");
 		this.sagaStateStore = Objects.requireNonNull(sagaStateStore, "sagaStateStore must not be null");
 		this.walletRepository = Objects.requireNonNull(walletRepository, "walletRepository must not be null");
@@ -121,6 +137,9 @@ public class TransferSagaOrchestrator {
 		this.maxContentionRetries = maxContentionRetries;
 		this.backoffMinMs = backoffMinMs;
 		this.backoffMaxMs = backoffMaxMs;
+		this.meterRegistry = meterRegistryProvider != null
+				? meterRegistryProvider.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
+				: new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
 		this.transferLocks = new ReentrantLock[LOCK_STRIPES];
 		for (int i = 0; i < LOCK_STRIPES; i++) {
 			this.transferLocks[i] = new ReentrantLock();
@@ -384,11 +403,22 @@ public class TransferSagaOrchestrator {
 				mutator.accept(latest);
 				transferRepository.save(latest);
 				sagaStateStore.updateStatus(latest.id(), latest.status(), latest.failureReason());
+				recordTerminalOutcome(latest.status());
 				return latest;
 			}));
 		} catch (OptimisticConcurrencyException | DuplicateEventException ex) {
 			return transferRepository.load(current.id())
 					.orElseThrow(() -> new TransferNotFoundException(current.id()));
+		}
+	}
+
+	private void recordTerminalOutcome(TransferStatus status) {
+		if (status == TransferStatus.COMPLETED || status == TransferStatus.FAILED || status == TransferStatus.REVERSED) {
+			io.micrometer.core.instrument.Counter.builder("mini_banking.transfer.outcome")
+					.description("Count of transfer sagas reaching a terminal outcome")
+					.tag("outcome", status.name())
+					.register(meterRegistry)
+					.increment();
 		}
 	}
 

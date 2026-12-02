@@ -549,6 +549,27 @@ class InternalReconciliationServiceUnitTest {
 		verify(queryRepository, never()).findBalancesBatch(any(), eq(1));
 	}
 
+	@Test
+	void recordsReconciliationIssuesOpenedMetricInMeterRegistry() {
+		io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+				new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		@SuppressWarnings("unchecked")
+		ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterProvider = mock(ObjectProvider.class);
+		when(meterProvider.getIfAvailable(any())).thenReturn(registry);
+
+		InternalReconciliationService metered = new InternalReconciliationService(
+				ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository,
+				Clock.fixed(NOW, ZoneOffset.UTC), false, 500, 300L, 300L, 300L, 5000, 60_000L,
+				null, null, meterProvider);
+		when(ledgerQuery.totalDebitMinusCredit()).thenReturn(1000L);
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		metered.run();
+
+		assertThat(registry.get("mini_banking.reconciliation.issues_opened")
+				.tag("kind", "internal").counter().count()).isEqualTo(1.0);
+	}
+
 	private static TransferSagaSummary sagaSummary(UUID id, long amount, TransferStatus status, Instant ts) {
 		return new TransferSagaSummary(id, UUID.randomUUID(), UUID.randomUUID(), amount, Currency.VND,
 				TransferType.STANDARD, null, status, 0, null, ts, ts);

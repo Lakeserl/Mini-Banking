@@ -83,7 +83,30 @@ public class InternalReconciliationService {
 	private final long maxDurationMs;
 	private final ObjectProvider<ProjectionRebuildService> rebuildServiceProvider;
 	private final ObjectProvider<PlatformTransactionManager> transactionManagerProvider;
+	private final io.micrometer.core.instrument.Counter issuesOpenedCounter;
 	private final JsonMapper mapper = JsonMapper.builder().build();
+
+	public InternalReconciliationService(
+			LedgerQueryRepository ledgerQuery,
+			TransferSagaStateStore sagaStateStore,
+			QueryRepository queryRepository,
+			WalletRepository walletRepository,
+			ReconciliationIssueRepository issueRepository,
+			Clock clock,
+			boolean schedulerEnabled,
+			int walletBatchSize,
+			long clearingGraceSeconds,
+			long postRebuildGraceSeconds,
+			long projectionLagGraceSeconds,
+			int maxWalletsPerRun,
+			long maxDurationMs,
+			ObjectProvider<ProjectionRebuildService> rebuildServiceProvider,
+			ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+		this(ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository, clock,
+				schedulerEnabled, walletBatchSize, clearingGraceSeconds, postRebuildGraceSeconds,
+				projectionLagGraceSeconds, maxWalletsPerRun, maxDurationMs,
+				rebuildServiceProvider, transactionManagerProvider, null);
+	}
 
 	@Autowired
 	public InternalReconciliationService(
@@ -101,7 +124,8 @@ public class InternalReconciliationService {
 			@Value("${reconciliation.internal.max-wallets-per-run:" + DEFAULT_MAX_WALLETS_PER_RUN + "}") int maxWalletsPerRun,
 			@Value("${reconciliation.internal.max-duration-ms:" + DEFAULT_MAX_DURATION_MS + "}") long maxDurationMs,
 			ObjectProvider<ProjectionRebuildService> rebuildServiceProvider,
-			ObjectProvider<PlatformTransactionManager> transactionManagerProvider) {
+			ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
+			ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
 		this.ledgerQuery = Objects.requireNonNull(ledgerQuery, "ledgerQuery");
 		this.sagaStateStore = Objects.requireNonNull(sagaStateStore, "sagaStateStore");
 		this.queryRepository = Objects.requireNonNull(queryRepository, "queryRepository");
@@ -141,6 +165,14 @@ public class InternalReconciliationService {
 		this.maxDurationMs = maxDurationMs;
 		this.rebuildServiceProvider = rebuildServiceProvider;
 		this.transactionManagerProvider = transactionManagerProvider;
+		io.micrometer.core.instrument.MeterRegistry meterRegistry = meterRegistryProvider != null
+				? meterRegistryProvider.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
+				: new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		this.issuesOpenedCounter = io.micrometer.core.instrument.Counter
+				.builder("mini_banking.reconciliation.issues_opened")
+				.description("Count of reconciliation issues opened")
+				.tag("kind", "internal")
+				.register(meterRegistry);
 	}
 
 	public InternalReconciliationService(
@@ -571,6 +603,10 @@ public class InternalReconciliationService {
 	private boolean openIssue(ReconciliationIssueType type, String dedupeKey, Map<String, Object> details,
 			Instant detectedAt) {
 		String json = mapper.writeValueAsString(details);
-		return issueRepository.openIfAbsent(type, dedupeKey, json, detectedAt);
+		boolean opened = issueRepository.openIfAbsent(type, dedupeKey, json, detectedAt);
+		if (opened) {
+			issuesOpenedCounter.increment();
+		}
+		return opened;
 	}
 }

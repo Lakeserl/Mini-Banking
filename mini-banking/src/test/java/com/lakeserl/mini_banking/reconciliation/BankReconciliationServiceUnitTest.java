@@ -706,6 +706,34 @@ class BankReconciliationServiceUnitTest {
 				.doesNotContain("\"bankStatus\":\"MISSING\"");
 	}
 
+	@Test
+	void recordsBankReconciliationIssuesOpenedMetricInMeterRegistry() {
+		io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+				new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		@SuppressWarnings("unchecked")
+		org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterProvider =
+				mock(org.springframework.beans.factory.ObjectProvider.class);
+		when(meterProvider.getIfAvailable(any())).thenReturn(registry);
+
+		BankReconciliationService metered = new BankReconciliationService(mockBankGateway, queryRepository,
+				depositCommandHandler, withdrawalCommandHandler, issueRepository, Clock.fixed(NOW, ZoneOffset.UTC),
+				false, 300L, 86_400L, 7, 1000, meterProvider);
+		UUID depId = UUID.randomUUID();
+		Instant olderThan24h = NOW.minusSeconds(90_000);
+		TransactionHistoryRow pending = txRow(depId, UUID.randomUUID(), "DEPOSIT", 100_000L, "PENDING",
+				"REF-METRIC", olderThan24h);
+		when(mockBankGateway.getDailyStatement(REPORT_DATE.minusDays(1), BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+		when(queryRepository.findStalePendingDeposits(NOW.minusSeconds(300))).thenReturn(List.of(pending));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		metered.runDailyReconciliation();
+
+		assertThat(registry.get("mini_banking.reconciliation.issues_opened")
+				.tag("kind", "bank").counter().count()).isEqualTo(1.0);
+	}
+
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,
 			String status, String bankRef, Instant occurredAt) {
 		return new TransactionHistoryRow(1L, txId, walletId, txType, "DEPOSIT".equals(txType) ? "IN" : "OUT",

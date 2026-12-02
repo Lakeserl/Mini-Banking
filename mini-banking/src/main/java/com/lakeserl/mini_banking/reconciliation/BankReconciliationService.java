@@ -74,7 +74,25 @@ public class BankReconciliationService {
 	private final long pendingEscalationThresholdSeconds;
 	private final int failedWithdrawalLookbackDays;
 	private final int crossDayMatchWindowDays;
+	private final io.micrometer.core.instrument.Counter issuesOpenedCounter;
 	private final JsonMapper mapper = JsonMapper.builder().build();
+
+	public BankReconciliationService(
+			MockBankGateway mockBankGateway,
+			QueryRepository queryRepository,
+			DepositCommandHandler depositCommandHandler,
+			WithdrawalCommandHandler withdrawalCommandHandler,
+			ReconciliationIssueRepository issueRepository,
+			Clock clock,
+			boolean schedulerEnabled,
+			long pendingDepositThresholdSeconds,
+			long pendingEscalationThresholdSeconds,
+			int failedWithdrawalLookbackDays,
+			int crossDayMatchWindowDays) {
+		this(mockBankGateway, queryRepository, depositCommandHandler, withdrawalCommandHandler, issueRepository, clock,
+				schedulerEnabled, pendingDepositThresholdSeconds, pendingEscalationThresholdSeconds,
+				failedWithdrawalLookbackDays, crossDayMatchWindowDays, null);
+	}
 
 	@Autowired
 	public BankReconciliationService(
@@ -92,7 +110,8 @@ public class BankReconciliationService {
 			@Value("${reconciliation.bank.failed-withdrawal-lookback-days:"
 					+ DEFAULT_FAILED_WITHDRAWAL_LOOKBACK_DAYS + "}") int failedWithdrawalLookbackDays,
 			@Value("${reconciliation.bank.cross-day-match-window-days:"
-					+ DEFAULT_CROSS_DAY_MATCH_WINDOW_DAYS + "}") int crossDayMatchWindowDays) {
+					+ DEFAULT_CROSS_DAY_MATCH_WINDOW_DAYS + "}") int crossDayMatchWindowDays,
+			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
 		this.mockBankGateway = Objects.requireNonNull(mockBankGateway, "mockBankGateway");
 		this.queryRepository = Objects.requireNonNull(queryRepository, "queryRepository");
 		this.depositCommandHandler = Objects.requireNonNull(depositCommandHandler, "depositCommandHandler");
@@ -124,6 +143,14 @@ public class BankReconciliationService {
 		this.pendingEscalationThresholdSeconds = pendingEscalationThresholdSeconds;
 		this.failedWithdrawalLookbackDays = failedWithdrawalLookbackDays;
 		this.crossDayMatchWindowDays = crossDayMatchWindowDays;
+		io.micrometer.core.instrument.MeterRegistry meterRegistry = meterRegistryProvider != null
+				? meterRegistryProvider.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
+				: new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		this.issuesOpenedCounter = io.micrometer.core.instrument.Counter
+				.builder("mini_banking.reconciliation.issues_opened")
+				.description("Count of reconciliation issues opened")
+				.tag("kind", "bank")
+				.register(meterRegistry);
 	}
 
 	public BankReconciliationService(
@@ -755,8 +782,12 @@ public class BankReconciliationService {
 
 	private boolean openIssue(String dedupeKey, Map<String, Object> details, Instant detectedAt) {
 		String json = mapper.writeValueAsString(details);
-		return issueRepository.openIfAbsent(ReconciliationIssueType.BANK_MISMATCH, boundDedupeKey(dedupeKey), json,
-				detectedAt);
+		boolean opened = issueRepository.openIfAbsent(ReconciliationIssueType.BANK_MISMATCH, boundDedupeKey(dedupeKey),
+				json, detectedAt);
+		if (opened) {
+			issuesOpenedCounter.increment();
+		}
+		return opened;
 	}
 
 	private static String boundDedupeKey(String dedupeKey) {

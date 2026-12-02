@@ -775,4 +775,30 @@ class TransferSagaOrchestratorUnitTest {
 			return Optional.ofNullable(rows.get(transferId));
 		}
 	}
+
+	@Test
+	void recordsCompletedOutcomeMetricInMeterRegistry() {
+		UUID alice = UUID.randomUUID();
+		UUID bob = UUID.randomUUID();
+		Wallet wAlice = Wallet.open(alice, UUID.randomUUID(), Currency.VND);
+		wAlice.credit(UUID.randomUUID(), Money.vnd(500_000), "BANK_SETTLEMENT", AccountType.SETTLEMENT);
+		walletRepository.save(wAlice);
+		Wallet wBob = Wallet.open(bob, UUID.randomUUID(), Currency.VND);
+		walletRepository.save(wBob);
+
+		io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+				new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		@SuppressWarnings("unchecked")
+		org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> provider =
+				mock(org.springframework.beans.factory.ObjectProvider.class);
+		org.mockito.Mockito.when(provider.getIfAvailable(org.mockito.ArgumentMatchers.any())).thenReturn(registry);
+
+		TransferSagaOrchestrator metered = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, walletHandler, eventStore, txTemplate, 2, 0L, 0L, provider);
+		UUID transferId = UUID.randomUUID();
+		Transfer result = metered.transfer(transferId, alice, bob, Money.vnd(100_000));
+		assertThat(result.status()).isEqualTo(TransferStatus.COMPLETED);
+		assertThat(registry.get("mini_banking.transfer.outcome").tag("outcome", "COMPLETED").counter().count())
+				.isEqualTo(1.0);
+	}
 }

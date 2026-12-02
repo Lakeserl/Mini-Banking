@@ -148,4 +148,23 @@ class OutboxRelayTest {
 		assertThat(firstPublishedAt).isNotNull();
 		assertThat(secondPublishedAt).isNull();
 	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void recordsPublishedAndFailedCountersInMeterRegistry() {
+		List<Long> ids = insertRows(2);
+		FakePublisher publisher = new FakePublisher();
+		publisher.failOnceOnId = ids.get(1);
+
+		io.micrometer.core.instrument.simple.SimpleMeterRegistry registry =
+				new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> provider =
+				mock(org.springframework.beans.factory.ObjectProvider.class);
+		when(provider.getIfAvailable(any())).thenReturn(registry);
+
+		OutboxRelay relay = new OutboxRelay(jdbc, tx, publisher, 100, provider);
+		assertThat(relay.relayOnce()).isEqualTo(1);
+		assertThat(registry.get("mini_banking.outbox.published").counter().count()).isEqualTo(1.0);
+		assertThat(registry.get("mini_banking.outbox.publish_failed").counter().count()).isEqualTo(1.0);
+	}
 }

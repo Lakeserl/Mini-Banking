@@ -7,12 +7,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 /**
  * Single-replica outbox relay (ADR-004): publishes unpublished rows in id order and stops at the first failure
@@ -34,9 +40,17 @@ public class OutboxRelay {
 	private final TransactionTemplate tx;
 	private final OutboxPublisher publisher;
 	private final int batchSize;
+	private final Counter publishedCounter;
+	private final Counter publishFailedCounter;
 
+	public OutboxRelay(JdbcTemplate jdbc, TransactionTemplate tx, OutboxPublisher publisher, int batchSize) {
+		this(jdbc, tx, publisher, batchSize, null);
+	}
+
+	@Autowired
 	public OutboxRelay(JdbcTemplate jdbc, TransactionTemplate tx, OutboxPublisher publisher,
-			@Value("${outbox.relay.batch-size:100}") int batchSize) {
+			@Value("${outbox.relay.batch-size:100}") int batchSize,
+			ObjectProvider<MeterRegistry> meterRegistryProvider) {
 		if (batchSize <= 0) {
 			throw new IllegalArgumentException("outbox.relay.batch-size must be positive");
 		}
@@ -44,6 +58,15 @@ public class OutboxRelay {
 		this.tx = tx;
 		this.publisher = publisher;
 		this.batchSize = batchSize;
+		MeterRegistry meterRegistry = meterRegistryProvider != null
+				? meterRegistryProvider.getIfAvailable(SimpleMeterRegistry::new)
+				: new SimpleMeterRegistry();
+		this.publishedCounter = Counter.builder("mini_banking.outbox.published")
+				.description("Count of outbox messages successfully published")
+				.register(meterRegistry);
+		this.publishFailedCounter = Counter.builder("mini_banking.outbox.publish_failed")
+				.description("Count of outbox publish failures")
+				.register(meterRegistry);
 	}
 
 	@Scheduled(fixedDelayString = "${outbox.relay.poll-interval-ms:200}")
@@ -68,10 +91,12 @@ public class OutboxRelay {
 				try {
 					publisher.publish(message);
 				} catch (OutboxPublishException e) {
+					publishFailedCounter.increment();
 					log.warn("Outbox message {} not published; stopping batch", message.id(), e);
 					return;
 				}
 				jdbc.update("UPDATE outbox SET published_at = now() WHERE id = ?", message.id());
+				publishedCounter.increment();
 				published.incrementAndGet();
 			}
 		});
