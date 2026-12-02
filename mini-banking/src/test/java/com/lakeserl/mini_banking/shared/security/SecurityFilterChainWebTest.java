@@ -91,5 +91,13 @@ class SecurityFilterChainWebTest {
 						.header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "GET"))
 				.andExpect(status().isForbidden())
 				.andExpect(header().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+
+		org.springframework.web.cors.CorsConfigurationSource configuredCors =
+				new SecurityConfig().corsConfigurationSource(java.util.List.of("http://localhost:3000"));
+		org.springframework.web.cors.CorsConfiguration cors =
+				configuredCors.getCorsConfiguration(new org.springframework.mock.web.MockHttpServletRequest("GET", "/api/wallets"));
+		org.assertj.core.api.Assertions.assertThat(cors).isNotNull();
+		org.assertj.core.api.Assertions.assertThat(cors.getAllowedHeaders()).contains("X-Correlation-Id");
+		org.assertj.core.api.Assertions.assertThat(cors.getExposedHeaders()).contains("X-Correlation-Id");
 	}
 }

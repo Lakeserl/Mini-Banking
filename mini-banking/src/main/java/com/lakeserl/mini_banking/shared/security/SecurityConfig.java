@@ -112,7 +112,8 @@ public class SecurityConfig {
 		CorsConfiguration config = new CorsConfiguration();
 		config.setAllowedOrigins(validOrigins);
 		config.setAllowedMethods(List.of("GET", "POST", "OPTIONS"));
-		config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Idempotency-Key"));
+		config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Idempotency-Key", "X-Correlation-Id"));
+		config.setExposedHeaders(List.of("X-Correlation-Id"));
 		config.setAllowCredentials(false);
 		config.setMaxAge(3600L);
 		source.registerCorsConfiguration("/api/**", config);

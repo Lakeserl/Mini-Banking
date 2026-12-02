@@ -798,7 +798,7 @@ class TransferSagaOrchestratorUnitTest {
 		UUID transferId = UUID.randomUUID();
 		Transfer result = metered.transfer(transferId, alice, bob, Money.vnd(100_000));
 		assertThat(result.status()).isEqualTo(TransferStatus.COMPLETED);
-		assertThat(registry.get("mini_banking.transfer.outcome").tag("outcome", "COMPLETED").counter().count())
+		assertThat(registry.get("mini_banking.transfer.outcome").tag("status", "COMPLETED").counter().count())
 				.isEqualTo(1.0);
 	}
 }

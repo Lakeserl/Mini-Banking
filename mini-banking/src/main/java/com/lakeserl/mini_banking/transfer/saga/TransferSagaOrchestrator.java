@@ -416,7 +416,7 @@ public class TransferSagaOrchestrator {
 		if (status == TransferStatus.COMPLETED || status == TransferStatus.FAILED || status == TransferStatus.REVERSED) {
 			io.micrometer.core.instrument.Counter.builder("mini_banking.transfer.outcome")
 					.description("Count of transfer sagas reaching a terminal outcome")
-					.tag("outcome", status.name())
+					.tag("status", status.name())
 					.register(meterRegistry)
 					.increment();
 		}

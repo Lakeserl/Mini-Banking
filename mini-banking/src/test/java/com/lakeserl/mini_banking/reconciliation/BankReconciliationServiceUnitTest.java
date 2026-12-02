@@ -731,7 +731,7 @@ class BankReconciliationServiceUnitTest {
 		metered.runDailyReconciliation();
 
 		assertThat(registry.get("mini_banking.reconciliation.issues_opened")
-				.tag("kind", "bank").counter().count()).isEqualTo(1.0);
+				.tag("type", "bank").counter().count()).isEqualTo(1.0);
 	}
 
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,

@@ -171,7 +171,7 @@ public class InternalReconciliationService {
 		this.issuesOpenedCounter = io.micrometer.core.instrument.Counter
 				.builder("mini_banking.reconciliation.issues_opened")
 				.description("Count of reconciliation issues opened")
-				.tag("kind", "internal")
+				.tag("type", "internal")
 				.register(meterRegistry);
 	}
 

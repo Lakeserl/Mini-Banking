@@ -567,7 +567,7 @@ class InternalReconciliationServiceUnitTest {
 		metered.run();
 
 		assertThat(registry.get("mini_banking.reconciliation.issues_opened")
-				.tag("kind", "internal").counter().count()).isEqualTo(1.0);
+				.tag("type", "internal").counter().count()).isEqualTo(1.0);
 	}
 
 	private static TransferSagaSummary sagaSummary(UUID id, long amount, TransferStatus status, Instant ts) {

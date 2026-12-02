@@ -149,7 +149,7 @@ public class BankReconciliationService {
 		this.issuesOpenedCounter = io.micrometer.core.instrument.Counter
 				.builder("mini_banking.reconciliation.issues_opened")
 				.description("Count of reconciliation issues opened")
-				.tag("kind", "bank")
+				.tag("type", "bank")
 				.register(meterRegistry);
 	}
 
