@@ -437,37 +437,50 @@ class ReconciliationPostgresTest {
 		UUID dep2 = insertHistoryRow(walletId, "DEPOSIT", "IN", "PENDING", t1, t1);
 		UUID dep3 = insertHistoryRow(walletId, "DEPOSIT", "IN", "PENDING", t2, t2);
 
-		var depPage1 = queryRepository.findStalePendingDeposits(cutoff, 2);
+		var depPage1 = queryRepository.findStalePendingDeposits(cutoff, 1);
 		assertThat(depPage1).extracting(QueryRepository.TransactionHistoryRow::transactionId)
-				.containsExactly(dep1, dep2);
-		var depLast = depPage1.getLast();
-		var depPage2 = queryRepository.findStalePendingDepositsAfter(cutoff, depLast.occurredAt(), depLast.id(), 2);
+				.containsExactly(dep1);
+		var depLast1 = depPage1.getLast();
+		var depPage2 = queryRepository.findStalePendingDepositsAfter(cutoff, depLast1.occurredAt(), depLast1.id(), 1);
 		assertThat(depPage2).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(dep2);
+		var depLast2 = depPage2.getLast();
+		var depPage3 = queryRepository.findStalePendingDepositsAfter(cutoff, depLast2.occurredAt(), depLast2.id(), 1);
+		assertThat(depPage3).extracting(QueryRepository.TransactionHistoryRow::transactionId)
 				.containsExactly(dep3);
 
 		UUID wd1 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "PENDING", t1, t1);
 		UUID wd2 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "PENDING", t1, t1);
 		UUID wd3 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "PENDING", t2, t2);
 
-		var wdPage1 = queryRepository.findStalePendingWithdrawals(cutoff, 2);
+		var wdPage1 = queryRepository.findStalePendingWithdrawals(cutoff, 1);
 		assertThat(wdPage1).extracting(QueryRepository.TransactionHistoryRow::transactionId)
-				.containsExactly(wd1, wd2);
-		var wdLast = wdPage1.getLast();
-		var wdPage2 = queryRepository.findStalePendingWithdrawalsAfter(cutoff, wdLast.occurredAt(), wdLast.id(), 2);
+				.containsExactly(wd1);
+		var wdLast1 = wdPage1.getLast();
+		var wdPage2 = queryRepository.findStalePendingWithdrawalsAfter(cutoff, wdLast1.occurredAt(), wdLast1.id(), 1);
 		assertThat(wdPage2).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(wd2);
+		var wdLast2 = wdPage2.getLast();
+		var wdPage3 = queryRepository.findStalePendingWithdrawalsAfter(cutoff, wdLast2.occurredAt(), wdLast2.id(), 1);
+		assertThat(wdPage3).extracting(QueryRepository.TransactionHistoryRow::transactionId)
 				.containsExactly(wd3);
 
 		UUID fail1 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "FAILED", t1, t1);
 		UUID fail2 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "FAILED", t1, t1);
 		UUID fail3 = insertHistoryRow(walletId, "WITHDRAWAL", "OUT", "FAILED", t2, t2);
 
-		var failPage1 = queryRepository.findFailedWithdrawalsBetween(from, cutoff, 2);
+		var failPage1 = queryRepository.findFailedWithdrawalsBetween(from, cutoff, 1);
 		assertThat(failPage1).extracting(QueryRepository.TransactionHistoryRow::transactionId)
-				.containsExactly(fail1, fail2);
-		var failLast = failPage1.getLast();
-		var failPage2 = queryRepository.findFailedWithdrawalsBetweenAfter(from, cutoff, failLast.updatedAt(),
-				failLast.id(), 2);
+				.containsExactly(fail1);
+		var failLast1 = failPage1.getLast();
+		var failPage2 = queryRepository.findFailedWithdrawalsBetweenAfter(from, cutoff, failLast1.updatedAt(),
+				failLast1.id(), 1);
 		assertThat(failPage2).extracting(QueryRepository.TransactionHistoryRow::transactionId)
+				.containsExactly(fail2);
+		var failLast2 = failPage2.getLast();
+		var failPage3 = queryRepository.findFailedWithdrawalsBetweenAfter(from, cutoff, failLast2.updatedAt(),
+				failLast2.id(), 1);
+		assertThat(failPage3).extracting(QueryRepository.TransactionHistoryRow::transactionId)
 				.containsExactly(fail3);
 	}
 

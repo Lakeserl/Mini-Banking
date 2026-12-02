@@ -343,7 +343,12 @@ public class BankReconciliationService {
 				opened += reconcileSinglePendingDeposit(pending, checkedAt, escalationCutoff, escalateUnresolved);
 			}
 			batches++;
-			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE || batches >= MAX_SWEEP_BATCHES) {
+			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE) {
+				break;
+			}
+			if (batches >= MAX_SWEEP_BATCHES) {
+				log.warn("Bank reconciliation sweep reached batch cap ({} batches); remaining rows deferred to next cycle",
+						MAX_SWEEP_BATCHES);
 				break;
 			}
 			TransactionHistoryRow last = batch.getLast();
@@ -359,9 +364,16 @@ public class BankReconciliationService {
 		String dedupeKey = boundDedupeKey("BANK_MISMATCH:PENDING_DEPOSIT:" + pending.transactionId());
 		String ref = pending.bankReference();
 		try {
-			Optional<BankTransaction> bankTx = (ref == null || ref.isBlank())
-					? Optional.empty()
-					: safeFindTransaction(ref);
+			Optional<BankTransaction> bankTx = Optional.empty();
+			boolean bankLookupFailed = false;
+			if (ref != null && !ref.isBlank()) {
+				try {
+					bankTx = mockBankGateway.findTransaction(ref);
+				} catch (RuntimeException ex) {
+					bankLookupFailed = true;
+					log.warn("Could not read bank transaction details for reference {}", ref, ex);
+				}
+			}
 			if (bankTx.isPresent()
 					&& ("SUCCESS".equals(bankTx.get().status()) || "REJECTED".equals(bankTx.get().status()))) {
 				BankTransaction tx = bankTx.get();
@@ -404,12 +416,15 @@ public class BankReconciliationService {
 					issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
 							"Auto-resolved: already-verified pending deposit settled", checkedAt);
 				} else if (escalateUnresolved && !pending.occurredAt().isAfter(escalationCutoff)) {
+					String bankStatus = bankLookupFailed
+							? "LOOKUP_ERROR"
+							: bankTx.map(BankTransaction::status).orElse("MISSING");
 					if (openIssue(dedupeKey,
 							Map.of("kind", "PENDING_DEPOSIT_UNRESOLVED",
 									"depositId", pending.transactionId().toString(),
 									"walletId", pending.walletId().toString(),
 									"bankReference", ref != null ? ref : "",
-									"bankStatus", bankTx.map(BankTransaction::status).orElse("MISSING")),
+									"bankStatus", bankStatus),
 							checkedAt)) {
 						opened++;
 					}
@@ -442,7 +457,12 @@ public class BankReconciliationService {
 				opened += reconcileSinglePendingWithdrawal(pending, checkedAt, escalationCutoff, escalateUnresolved);
 			}
 			batches++;
-			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE || batches >= MAX_SWEEP_BATCHES) {
+			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE) {
+				break;
+			}
+			if (batches >= MAX_SWEEP_BATCHES) {
+				log.warn("Bank reconciliation sweep reached batch cap ({} batches); remaining rows deferred to next cycle",
+						MAX_SWEEP_BATCHES);
 				break;
 			}
 			TransactionHistoryRow last = batch.getLast();
@@ -537,7 +557,12 @@ public class BankReconciliationService {
 				}
 			}
 			batches++;
-			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE || batches >= MAX_SWEEP_BATCHES) {
+			if (batch.size() < QueryRepository.DEFAULT_SWEEP_BATCH_SIZE) {
+				break;
+			}
+			if (batches >= MAX_SWEEP_BATCHES) {
+				log.warn("Bank reconciliation sweep reached batch cap ({} batches); remaining rows deferred to next cycle",
+						MAX_SWEEP_BATCHES);
 				break;
 			}
 			TransactionHistoryRow last = batch.getLast();

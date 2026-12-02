@@ -664,4 +664,20 @@ class WithdrawalCommandHandlerUnitTest {
 		assertThatThrownBy(() -> handler.withdraw(withdrawalId, walletId, amount, "97043612345678"))
 				.isInstanceOf(ConflictingTransactionException.class);
 	}
+
+	@Test
+	void reconcilePendingWithdrawalReturnsUnresolvedWhenFindPayoutThrowsTransiently() {
+		UUID withdrawalId = UUID.randomUUID();
+		UUID walletId = UUID.randomUUID();
+		Money amount = Money.vnd(200_000);
+		Withdrawal pending = Withdrawal.request(withdrawalId, walletId, amount, "97043612345678", TEST_PEPPER);
+		pending.markCommitted();
+		when(withdrawalRepository.load(withdrawalId)).thenReturn(Optional.of(pending));
+		UUID debitEventId = Wallet.debitEventId(withdrawalId, walletId);
+		when(eventStore.contains(debitEventId)).thenReturn(true);
+		when(mockBankGateway.findPayout(withdrawalId))
+				.thenThrow(new RuntimeException("transient gateway timeout"));
+
+		assertThat(handler.reconcilePendingWithdrawal(withdrawalId)).isEqualTo(ReconcileOutcome.UNRESOLVED);
+	}
 }

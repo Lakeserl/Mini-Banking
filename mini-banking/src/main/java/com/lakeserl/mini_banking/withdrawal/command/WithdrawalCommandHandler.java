@@ -189,7 +189,14 @@ public class WithdrawalCommandHandler {
 				}
 			}
 
-			Optional<BankTransaction> bankTxOpt = mockBankGateway.findPayout(withdrawal.id());
+			Optional<BankTransaction> bankTxOpt;
+			try {
+				bankTxOpt = mockBankGateway.findPayout(withdrawal.id());
+			} catch (RuntimeException ex) {
+				log.warn("Transient failure checking bank payout during reconciliation for withdrawalId={}; keeping PENDING",
+						withdrawal.id(), ex);
+				return ReconcileOutcome.UNRESOLVED;
+			}
 			if (bankTxOpt.isEmpty()) {
 				return ReconcileOutcome.UNRESOLVED;
 			}

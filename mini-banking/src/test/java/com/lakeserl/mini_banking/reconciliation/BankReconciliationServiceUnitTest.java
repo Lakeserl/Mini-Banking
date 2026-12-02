@@ -676,6 +676,36 @@ class BankReconciliationServiceUnitTest {
 		verify(withdrawalCommandHandler).ensureCompensatedIfFailed(overflowId);
 	}
 
+	@Test
+	void dailyEscalationRecordsLookupErrorInsteadOfMissingWhenFindTransactionThrows() {
+		UUID walletId = UUID.randomUUID();
+		UUID depositId = UUID.randomUUID();
+		Instant olderThan24h = NOW.minusSeconds(90_000);
+		TransactionHistoryRow pending = txRow(depositId, walletId, "DEPOSIT", 100_000L, "PENDING",
+				"REF-ERR-24H", olderThan24h);
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE.minusDays(1), BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+		when(queryRepository.findStalePendingDeposits(NOW.minusSeconds(300))).thenReturn(List.of(pending));
+		when(mockBankGateway.findTransaction("REF-ERR-24H"))
+				.thenThrow(new RuntimeException("bank gateway 503"));
+		when(depositCommandHandler.settleIfAlreadyVerified(eq(depositId), eq(walletId), any(), eq("REF-ERR-24H")))
+				.thenReturn(false);
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.runDailyReconciliation();
+
+		assertThat(result.issuesOpened()).isEqualTo(1);
+		ArgumentCaptor<String> detailsCaptor = ArgumentCaptor.forClass(String.class);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + depositId), detailsCaptor.capture(), eq(NOW));
+		assertThat(detailsCaptor.getValue())
+				.contains("PENDING_DEPOSIT_UNRESOLVED")
+				.contains("\"bankStatus\":\"LOOKUP_ERROR\"")
+				.doesNotContain("\"bankStatus\":\"MISSING\"");
+	}
+
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,
 			String status, String bankRef, Instant occurredAt) {
 		return new TransactionHistoryRow(1L, txId, walletId, txType, "DEPOSIT".equals(txType) ? "IN" : "OUT",

@@ -17,7 +17,7 @@ Most CRUD wallet demos break the moment two transfers hit the same row concurren
 2. **Command & Saga Core (Write Side)**  
    Commands (`Wallet`, `Deposit`, `Withdrawal`, `TransferSagaOrchestrator`) never mutate read tables directly. They validate domain invariants, acquire optimistic locks (`version`), and append immutable domain events + outbox records into **PostgreSQL 16** within a single ACID transaction.
 3. **Zero-Drop Event Propagation (`PostgreSQL 16 → Kafka → Projectors`)**  
-   Instead of dual-writing to Postgres and Kafka (which risks silent drift if Kafka is unreachable), `OutboxRelay` polls unpublished rows from `outbox` and publishes them to **Apache Kafka (KRaft)**. Dedicated consumers (`LedgerProjector`, `WalletBalanceProjector`, `TransactionHistoryProjector`) asynchronously project read views and double-entry ledger rows.
+   Instead of dual-writing to Postgres and Kafka (which risks silent drift if Kafka is unreachable), `OutboxRelay` polls unpublished rows from `outbox` and publishes them to **Apache Kafka (KRaft)**. Dedicated consumers (`LedgerProjector`, `BalanceProjector`, `TransactionHistoryProjector`) asynchronously project read views and double-entry ledger rows.
 4. **Reconciliation Safety Net (`Reconciliation`)**  
    Scheduled jobs continuously cross-check the Event Store against Double-Entry Ledger entries, CQRS read models, and external Bank Gateway records—automatically settling `PENDING` timeouts or raising deduplicated `reconciliation_issues` alerts.
 
@@ -94,7 +94,7 @@ Security controls are enforced across four concrete layers rather than relying o
 
 The repository includes automated unit, property-based (`jqwik` — 10,000+ randomized operation sequences for wallet invariants and double-entry ledger balance), real **PostgreSQL 16 Testcontainers**, **EmbeddedKafka**, MockMvc security tests, and bash CI harness tests:
 
-- **Backend Suite:** `500` tests passing (`0` failures, `0` skipped)
+- **Backend Suite:** `507+` tests passing (`0` failures, `0` skipped)
 - **CI/CD & Compose Harness:** `15` script tests passing + dev/prod `docker compose config -q` validation
 
 ### Run locally
@@ -104,7 +104,7 @@ cp .env.example .env
 docker compose -f docker-compose.dev.yml up -d postgres kafka
 
 # 2. Run the full Maven test suite (requires Java 21 & Docker for Testcontainers)
-./mini-banking/mvnw -f mini-banking/pom.xml test
+./mini-banking/mvnw -f mini-banking/pom.xml clean test
 
 # 3. Validate CI/CD backup, migration, deploy, rollback, and GitHub status scripts
 bash scripts/test-ci-scripts.sh
