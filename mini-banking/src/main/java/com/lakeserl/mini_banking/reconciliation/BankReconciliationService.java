@@ -417,6 +417,16 @@ public class BankReconciliationService {
 					if (settledStatus != DepositStatus.PENDING) {
 						issueRepository.resolveOpenByDedupeKey(dedupeKey, AUTO_RESOLVED_BY,
 								"Auto-resolved: pending deposit settled (" + settledStatus + ")", checkedAt);
+					} else if (escalateUnresolved && !pending.occurredAt().isAfter(escalationCutoff)) {
+						if (openIssue(dedupeKey,
+								Map.of("kind", "PENDING_DEPOSIT_UNRESOLVED",
+										"depositId", pending.transactionId().toString(),
+										"walletId", pending.walletId().toString(),
+										"bankReference", ref != null ? ref : "",
+										"bankStatus", tx.status()),
+								checkedAt)) {
+							opened++;
+						}
 					}
 				} catch (RuntimeException ex) {
 					log.warn("Failed to settle stale pending deposit {}; opening reconciliation issue",
@@ -718,7 +728,7 @@ public class BankReconciliationService {
 
 	private boolean isCrossDayMatchedInSystem(LocalDate statementDate, String bankReference, BankStatementEntry bank,
 			List<TransactionHistoryRow> matches) {
-		if (matches.size() != 1) {
+		if (crossDayMatchWindowDays == 0 || matches.size() != 1) {
 			return false;
 		}
 		TransactionHistoryRow sys = matches.getFirst();
@@ -727,7 +737,8 @@ public class BankReconciliationService {
 		}
 		LocalDate sysDate = sys.updatedAt().atZone(BANK_ZONE).toLocalDate();
 		long dayOffset = Math.abs(ChronoUnit.DAYS.between(statementDate, sysDate));
-		if (dayOffset <= crossDayMatchWindowDays) {
+		long minOffset = statementDate.isBefore(clock.instant().atZone(BANK_ZONE).toLocalDate()) ? 1L : 0L;
+		if (dayOffset >= minOffset && dayOffset <= crossDayMatchWindowDays) {
 			log.info("Bank reconciliation cross-day match: bankReference={} dayOffset={}", bankReference, dayOffset);
 			return true;
 		}
@@ -735,6 +746,9 @@ public class BankReconciliationService {
 	}
 
 	private boolean isCrossDayMatchedInBank(LocalDate systemDate, String bankReference, TransactionHistoryRow sys) {
+		if (crossDayMatchWindowDays == 0) {
+			return false;
+		}
 		Optional<BankTransaction> bankTxOpt = safeFindTransaction(bankReference);
 		if (bankTxOpt.isEmpty()) {
 			return false;
@@ -745,7 +759,8 @@ public class BankReconciliationService {
 		}
 		LocalDate bankDate = tx.recordedAt().atZone(BANK_ZONE).toLocalDate();
 		long dayOffset = Math.abs(ChronoUnit.DAYS.between(systemDate, bankDate));
-		if (dayOffset <= crossDayMatchWindowDays) {
+		long minOffset = systemDate.isBefore(clock.instant().atZone(BANK_ZONE).toLocalDate()) ? 1L : 0L;
+		if (dayOffset >= minOffset && dayOffset <= crossDayMatchWindowDays) {
 			log.info("Bank reconciliation cross-day match: bankReference={} dayOffset={}", bankReference, dayOffset);
 			return true;
 		}

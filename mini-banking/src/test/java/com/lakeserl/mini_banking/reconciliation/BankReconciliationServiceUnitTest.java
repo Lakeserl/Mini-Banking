@@ -734,6 +734,104 @@ class BankReconciliationServiceUnitTest {
 				.tag("type", "bank").counter().count()).isEqualTo(1.0);
 	}
 
+	@Test
+	void dailyEscalationOpensIssueWhenBankIsTerminalButDepositSettleReturnsPending() {
+		UUID walletId = UUID.randomUUID();
+		UUID depositId = UUID.randomUUID();
+		Instant olderThan24h = NOW.minusSeconds(90_000);
+		TransactionHistoryRow pending = txRow(depositId, walletId, "DEPOSIT", 100_000L, "PENDING",
+				"REF-TERM-PEND", olderThan24h);
+
+		when(mockBankGateway.getDailyStatement(REPORT_DATE.minusDays(1), BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of());
+		when(queryRepository.findStalePendingDeposits(NOW.minusSeconds(300))).thenReturn(List.of(pending));
+		when(mockBankGateway.findTransaction("REF-TERM-PEND")).thenReturn(Optional.of(
+				new BankTransaction("REF-TERM-PEND", "DEPOSIT", depositId, Money.vnd(100_000),
+						"REJECTED", "Declined", olderThan24h)));
+		when(depositCommandHandler.deposit(depositId, walletId, Money.vnd(100_000), "REF-TERM-PEND"))
+				.thenReturn(DepositStatus.PENDING);
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		ReconciliationRunResult result = service.runDailyReconciliation();
+
+		assertThat(result.issuesOpened()).isEqualTo(1);
+		ArgumentCaptor<String> detailsCaptor = ArgumentCaptor.forClass(String.class);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:PENDING_DEPOSIT:" + depositId), detailsCaptor.capture(), eq(NOW));
+		assertThat(detailsCaptor.getValue())
+				.contains("PENDING_DEPOSIT_UNRESOLVED")
+				.contains("\"bankStatus\":\"REJECTED\"");
+	}
+
+	@Test
+	void crossDayMatchRespectsZeroWindowAndDoesNotTreatSameDayOmissionAsCrossDayOnClosedDate() {
+		LocalDate closedDate = REPORT_DATE.minusDays(1);
+		Instant closedDayNoon = closedDate.atTime(12, 0).atZone(BankReconciliationService.BANK_ZONE).toInstant();
+		UUID depositId = UUID.randomUUID();
+		String ref = "REF-SAME-DAY-OMIT";
+		TransactionHistoryRow settled = txRow(depositId, UUID.randomUUID(), "DEPOSIT", 250_000L, "CONFIRMED",
+				ref, closedDayNoon);
+
+		when(mockBankGateway.getDailyStatement(closedDate, BankReconciliationService.BANK_ZONE)).thenReturn(List.of());
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of(settled));
+		when(mockBankGateway.findTransaction(ref)).thenReturn(Optional.of(
+				new BankTransaction(ref, "DEPOSIT", depositId, Money.vnd(250_000), "SUCCESS", null, closedDayNoon)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		// Default window = 3: same-day (dayOffset == 0) missing from closed-day EOD statement MUST still open MISSING_IN_BANK
+		ReconciliationRunResult resultWithWindow = service.reconcileDate(closedDate);
+		assertThat(resultWithWindow.issuesOpened()).isEqualTo(1);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MISSING_IN_BANK:" + closedDate + ":" + ref), anyString(), eq(NOW));
+
+		// Window = 0: disables cross-day fallback even when dayOffset == 1 (both MISSING_IN_BANK and EXTRA_IN_BANK)
+		Instant nextDayNoon = closedDate.plusDays(1).atTime(12, 0).atZone(BankReconciliationService.BANK_ZONE).toInstant();
+		UUID crossDayMissingId = UUID.randomUUID();
+		String refMissingDay1 = "REF-DAY1-MISSING";
+		TransactionHistoryRow sysDay0 = txRow(crossDayMissingId, UUID.randomUUID(), "DEPOSIT", 150_000L, "CONFIRMED",
+				refMissingDay1, closedDayNoon);
+		UUID crossDayExtraId = UUID.randomUUID();
+		String refExtraDay1 = "REF-DAY1-EXTRA";
+		BankStatementEntry bankExtraDay0 = new BankStatementEntry(refExtraDay1, "DEPOSIT", crossDayExtraId,
+				Money.vnd(175_000), "SUCCESS", closedDayNoon);
+		TransactionHistoryRow sysNextDay = txRow(crossDayExtraId, UUID.randomUUID(), "DEPOSIT", 175_000L, "CONFIRMED",
+				refExtraDay1, nextDayNoon);
+		UUID sameDayExtraId = UUID.randomUUID();
+		String refExtraDay0 = "REF-DAY0-EXTRA";
+		BankStatementEntry bankSameDayExtra = new BankStatementEntry(refExtraDay0, "DEPOSIT", sameDayExtraId,
+				Money.vnd(125_000), "SUCCESS", closedDayNoon);
+		TransactionHistoryRow sysSameDay = txRow(sameDayExtraId, UUID.randomUUID(), "DEPOSIT", 125_000L, "CONFIRMED",
+				refExtraDay0, closedDayNoon);
+
+		when(mockBankGateway.getDailyStatement(closedDate, BankReconciliationService.BANK_ZONE))
+				.thenReturn(List.of(bankExtraDay0, bankSameDayExtra));
+		when(queryRepository.findSettledBankTransactions(any(), any())).thenReturn(List.of(sysDay0));
+		when(mockBankGateway.findTransaction(refMissingDay1)).thenReturn(Optional.of(
+				new BankTransaction(refMissingDay1, "DEPOSIT", crossDayMissingId, Money.vnd(150_000),
+						"SUCCESS", null, nextDayNoon)));
+		when(queryRepository.findConfirmedBankTxByReferences(any())).thenReturn(Map.of(
+				refExtraDay1, List.of(sysNextDay),
+				refExtraDay0, List.of(sysSameDay)));
+
+		// With window = 3 on closedDate: dayOffset == 1 matches both directions, but same-day (dayOffset == 0) EXTRA_IN_BANK opens
+		ReconciliationRunResult resultWindow3 = service.reconcileDate(closedDate);
+		assertThat(resultWindow3.issuesOpened()).isEqualTo(1);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:EXTRA_IN_BANK:" + closedDate + ":" + refExtraDay0), anyString(), eq(NOW));
+
+		// With window = 0: disables cross-day fallback for dayOffset == 1 in both directions (all 3 open)
+		BankReconciliationService zeroWindowService = new BankReconciliationService(mockBankGateway, queryRepository,
+				depositCommandHandler, withdrawalCommandHandler, issueRepository, Clock.fixed(NOW, ZoneOffset.UTC),
+				false, 300L, 86_400L, 7, 0);
+		ReconciliationRunResult resultZeroWindow = zeroWindowService.reconcileDate(closedDate);
+		assertThat(resultZeroWindow.issuesOpened()).isEqualTo(3);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:MISSING_IN_BANK:" + closedDate + ":" + refMissingDay1), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BANK_MISMATCH),
+				eq("BANK_MISMATCH:EXTRA_IN_BANK:" + closedDate + ":" + refExtraDay1), anyString(), eq(NOW));
+	}
+
 	private static TransactionHistoryRow txRow(UUID txId, UUID walletId, String txType, long amount,
 			String status, String bankRef, Instant occurredAt) {
 		return new TransactionHistoryRow(1L, txId, walletId, txType, "DEPOSIT".equals(txType) ? "IN" : "OUT",
