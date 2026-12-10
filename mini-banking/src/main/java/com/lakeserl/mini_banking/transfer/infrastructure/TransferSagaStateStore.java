@@ -79,7 +79,10 @@ public class TransferSagaStateStore {
 
 	private static final String UPDATE_STATUS = """
 			UPDATE transfer_saga_state
-			SET status = ?, failure_reason = ?, updated_at = ?
+			SET status = ?,
+			    failure_reason = ?,
+			    retry_count = CASE WHEN status = 'INITIATED' AND ? = 'DEBITED' THEN 0 ELSE retry_count END,
+			    updated_at = ?
 			WHERE transfer_id = ?
 			""";
 
@@ -218,7 +221,7 @@ public class TransferSagaStateStore {
 		Objects.requireNonNull(transferId, "transferId must not be null");
 		Objects.requireNonNull(status, "status must not be null");
 		OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
-		jdbc.update(UPDATE_STATUS, status.name(), failureReason, now, transferId);
+		jdbc.update(UPDATE_STATUS, status.name(), failureReason, status.name(), now, transferId);
 	}
 
 	public List<StuckSaga> findStuck(Duration olderThan, int limit) {

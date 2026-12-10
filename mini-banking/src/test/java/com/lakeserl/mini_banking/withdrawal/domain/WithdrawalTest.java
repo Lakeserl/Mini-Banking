@@ -186,4 +186,18 @@ class WithdrawalTest {
 				.isInstanceOf(IllegalArgumentException.class)
 				.hasMessageContaining("placeholder");
 	}
+
+	@Test
+	void requestRejectsWhitespacePaddedShortOrOverlongBankAccountWhileMaskAccountStaysSafe() {
+		assertThatThrownBy(() -> Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "   1   "))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "123"))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "1".repeat(65)))
+				.isInstanceOf(IllegalArgumentException.class);
+
+		assertThat(Withdrawal.maskAccount("   1   ")).isEqualTo("****");
+		Withdrawal exactMin = Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "  1234  ");
+		assertThat(exactMin.bankAccount()).isEqualTo("****");
+	}
 }

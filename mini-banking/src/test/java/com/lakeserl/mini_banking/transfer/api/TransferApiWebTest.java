@@ -374,5 +374,12 @@ class TransferApiWebTest {
 								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
 				.andExpect(status().isOk())
 				.andExpect(jsonPath("$.transferId").value(transferId.toString()));
+
+		// Admin with non-UUID OIDC subject -> 200
+		mockMvc.perform(get("/api/transfers/{id}", transferId)
+						.with(jwt().jwt(j -> j.subject("auth0|ops-admin-1").claim("roles", List.of("ADMIN")))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.transferId").value(transferId.toString()));
 	}
 }

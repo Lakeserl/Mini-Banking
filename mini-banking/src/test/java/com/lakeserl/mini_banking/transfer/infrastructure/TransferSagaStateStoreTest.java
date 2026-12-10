@@ -383,6 +383,31 @@ class TransferSagaStateStoreTest {
 		assertThat(secondInserted).isTrue();
 	}
 
+	@Test
+	void updateStatusResetsRetryCountOnlyOnInitiatedToDebitedTransition() {
+		UUID transferId = UUID.randomUUID();
+		insertRow(transferId, UUID.randomUUID(), UUID.randomUUID(), 50_000L, TransferType.STANDARD, null,
+				TransferStatus.INITIATED, clock.instant().minusSeconds(60));
+		store.incrementRetry(transferId);
+		store.incrementRetry(transferId);
+		store.incrementRetry(transferId);
+		assertThat(store.findById(transferId)).get().extracting(TransferSagaSummary::retryCount).isEqualTo(3);
+
+		store.updateStatus(transferId, TransferStatus.DEBITED, null);
+		assertThat(store.findById(transferId)).get().satisfies(summary -> {
+			assertThat(summary.status()).isEqualTo(TransferStatus.DEBITED);
+			assertThat(summary.retryCount()).isZero();
+		});
+
+		store.incrementRetry(transferId);
+		store.incrementRetry(transferId);
+		store.updateStatus(transferId, TransferStatus.REVERSING, "CREDIT_FAILED");
+		assertThat(store.findById(transferId)).get().satisfies(summary -> {
+			assertThat(summary.status()).isEqualTo(TransferStatus.REVERSING);
+			assertThat(summary.retryCount()).isEqualTo(2);
+		});
+	}
+
 	private void insertRow(UUID transferId, UUID source, UUID dest, long amount, TransferType type,
 			UUID originalTransferId, TransferStatus status, Instant timestamp) {
 		OffsetDateTime odt = OffsetDateTime.ofInstant(timestamp, ZoneOffset.UTC);

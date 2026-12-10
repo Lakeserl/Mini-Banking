@@ -77,12 +77,7 @@ public class WalletQueryController {
 			@PathVariable UUID id,
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
-		UUID userId = requireUserId(jwt);
-		WalletBalanceRow row = requireAuthorizedWallet(id, userId, authentication);
-		if (isAdmin(authentication) && !row.ownerId().equals(userId)) {
-			log.info("ADMIN_AUDIT action=READ_WALLET_BALANCE adminId={} walletId={} ownerId={}",
-					userId, id, row.ownerId());
-		}
+		WalletBalanceRow row = requireAuthorizedWallet(id, jwt, authentication, "READ_WALLET_BALANCE");
 		return toBalanceResponse(row);
 	}
 
@@ -93,12 +88,7 @@ public class WalletQueryController {
 			@RequestParam(defaultValue = "20") int limit,
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
-		UUID userId = requireUserId(jwt);
-		WalletBalanceRow row = requireAuthorizedWallet(id, userId, authentication);
-		if (isAdmin(authentication) && !row.ownerId().equals(userId)) {
-			log.info("ADMIN_AUDIT action=READ_WALLET_TRANSACTIONS adminId={} walletId={} ownerId={}",
-					userId, id, row.ownerId());
-		}
+		requireAuthorizedWallet(id, jwt, authentication, "READ_WALLET_TRANSACTIONS");
 
 		if (limit < 1 || limit > MAX_LIMIT) {
 			throw new IllegalArgumentException("limit must be between 1 and " + MAX_LIMIT);
@@ -150,13 +140,31 @@ public class WalletQueryController {
 				row.totalTransfer(), row.totalRefund(), row.transactionCount());
 	}
 
-	private WalletBalanceRow requireAuthorizedWallet(UUID walletId, UUID userId, Authentication auth) {
+	private WalletBalanceRow requireAuthorizedWallet(UUID walletId, Jwt jwt, Authentication auth, String adminAction) {
+		if (isAdmin(auth)) {
+			WalletBalanceRow row = queryRepository.findBalance(walletId)
+					.orElseThrow(() -> new WalletNotFoundException(walletId));
+			String actor = resolveAdminActor(jwt, auth);
+			if (!row.ownerId().toString().equals(actor)) {
+				log.info("ADMIN_AUDIT action={} adminId={} walletId={} ownerId={}",
+						adminAction, actor, walletId, row.ownerId());
+			}
+			return row;
+		}
+		UUID userId = requireUserId(jwt);
 		WalletBalanceRow row = queryRepository.findBalance(walletId)
 				.orElseThrow(() -> new WalletNotFoundException(walletId));
-		if (row.ownerId().equals(userId) || isAdmin(auth)) {
+		if (row.ownerId().equals(userId)) {
 			return row;
 		}
 		throw new AccessDeniedException("User " + userId + " is not authorized to access wallet " + walletId);
+	}
+
+	private static String resolveAdminActor(Jwt jwt, Authentication auth) {
+		String raw = (jwt != null && jwt.getSubject() != null && !jwt.getSubject().isBlank())
+				? jwt.getSubject()
+				: (auth != null && auth.getName() != null && !auth.getName().isBlank() ? auth.getName() : "unknown");
+		return raw.replace('\r', '_').replace('\n', '_');
 	}
 
 	private static boolean isAdmin(Authentication auth) {

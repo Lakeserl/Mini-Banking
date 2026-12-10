@@ -342,6 +342,9 @@ public class TransferSagaOrchestrator {
 					}
 				}
 			}
+			if (transfer.status() == TransferStatus.DEBITED) {
+				currentRetryCount = 0;
+			}
 		}
 
 		if (transfer.status() == TransferStatus.DEBITED) {

@@ -749,9 +749,12 @@ class TransferSagaOrchestratorUnitTest {
 		public synchronized void updateStatus(UUID transferId, TransferStatus status, String failureReason) {
 			TransferSagaSummary existing = rows.get(transferId);
 			if (existing != null) {
+				int nextRetryCount = (existing.status() == TransferStatus.INITIATED && status == TransferStatus.DEBITED)
+						? 0
+						: existing.retryCount();
 				rows.put(transferId, new TransferSagaSummary(existing.transferId(), existing.sourceWalletId(),
 						existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
-						existing.originalTransferId(), status, existing.retryCount(), failureReason,
+						existing.originalTransferId(), status, nextRetryCount, failureReason,
 						existing.createdAt(), clock.instant()));
 			}
 		}
@@ -800,5 +803,37 @@ class TransferSagaOrchestratorUnitTest {
 		assertThat(result.status()).isEqualTo(TransferStatus.COMPLETED);
 		assertThat(registry.get("mini_banking.transfer.outcome").tag("status", "COMPLETED").counter().count())
 				.isEqualTo(1.0);
+	}
+
+	@Test
+	void creditStageGetsFreshRetryBudgetAfterDebitSucceedsOnFinalRecoveryAttempt() {
+		UUID sourceId = openFundedWallet(500_000L);
+		UUID destId = openFundedWallet(0L);
+		UUID transferId = UUID.randomUUID();
+
+		// Pre-create INITIATED transfer (simulating debit failed on initial HTTP + recovery attempts 1 & 2)
+		Transfer init = Transfer.initiate(transferId, sourceId, destId, Money.vnd(100_000L), TransferType.STANDARD, null);
+		transferRepository.save(init);
+		sagaStateStore.insertInitiated(transferId, sourceId, destId, Money.vnd(100_000L), TransferType.STANDARD, null,
+				200_000_000L);
+
+		// Simulate credit throwing one transient failure on attempt 3/3 right after debit succeeds
+		WalletCommandHandler failCreditOnceHandler = new WalletCommandHandler(walletRepository, eventStore) {
+			@Override
+			public ApplyResult credit(UUID walletId, UUID transactionId, Money amount, String counterpartAccountId,
+					AccountType counterpartType) {
+				throw new OptimisticConcurrencyException("transient credit contention");
+			}
+		};
+		TransferSagaOrchestrator retryOrch = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, failCreditOnceHandler, eventStore, txTemplate, 0, 0L, 0L);
+
+		Transfer result = retryOrch.resume(transferId, 3, 3);
+
+		// Debit succeeded on final attempt -> credit must stay DEBITED with retryCount reset to 0, NOT immediately REVERSED
+		assertThat(result.status()).isEqualTo(TransferStatus.DEBITED);
+		assertThat(sagaStateStore.findById(transferId)).get()
+				.extracting(TransferSagaStateStore.TransferSagaSummary::retryCount)
+				.isEqualTo(0);
 	}
 }

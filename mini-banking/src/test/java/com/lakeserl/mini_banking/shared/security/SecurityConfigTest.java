@@ -251,6 +251,23 @@ class SecurityConfigTest {
 					assertThat(ctx.getStartupFailure())
 							.hasMessageContaining("No qualifying bean of type 'org.springframework.security.oauth2.jwt.JwtDecoder'");
 				});
+
+		new org.springframework.boot.test.context.runner.WebApplicationContextRunner()
+				.withConfiguration(org.springframework.boot.autoconfigure.AutoConfigurations.of(
+						org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerAutoConfiguration.class))
+				.withUserConfiguration(SecurityConfig.class, DevAuthController.class)
+				.withBean(IdempotencyService.class, () -> Mockito.mock(IdempotencyService.class))
+				.withPropertyValues(
+						"spring.profiles.active=dev",
+						"security.dev-auth.enabled=true",
+						"security.jwt.secret=" + SECRET,
+						"spring.security.oauth2.resourceserver.jwt.jwk-set-uri=https://idp.example/jwks")
+				.run(ctx -> {
+					assertThat(ctx).hasNotFailed();
+					assertThat(ctx).doesNotHaveBean("hmacJwtDecoder");
+					assertThat(ctx).doesNotHaveBean(DevAuthController.class);
+					assertThat(ctx).hasSingleBean(JwtDecoder.class);
+				});
 	}
 
 	@Test

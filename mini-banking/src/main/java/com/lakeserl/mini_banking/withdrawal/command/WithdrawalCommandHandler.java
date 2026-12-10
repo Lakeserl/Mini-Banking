@@ -98,6 +98,7 @@ public class WithdrawalCommandHandler {
 		Objects.requireNonNull(walletId, "walletId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		String normalizedAccount = Withdrawal.normalizeBankAccount(bankAccount);
+		Withdrawal.validateBankAccountLength(normalizedAccount);
 
 		ReentrantLock lock = lockFor(withdrawalId);
 		lock.lock();

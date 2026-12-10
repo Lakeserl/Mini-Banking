@@ -270,4 +270,27 @@ class WalletQueryControllerWebTest {
 				.getContentAsString();
 		assertThat(body).contains("\"totalDeposit\":10000000000000000000");
 	}
+
+	@Test
+	void getBalanceAndTransactionsAllowAdminWithNonUuidOidcSubject() throws Exception {
+		UUID walletId = UUID.randomUUID();
+		UUID ownerId = UUID.randomUUID();
+		Instant t1 = Instant.parse("2026-11-21T09:00:00Z");
+
+		when(queryRepository.findBalance(walletId)).thenReturn(Optional.of(
+				new WalletBalanceRow(walletId, ownerId, "VND", 500_000L, "ACTIVE", 2L, t1)));
+		when(queryRepository.findTransactions(eq(walletId), isNull(), eq(21))).thenReturn(List.of());
+
+		mockMvc.perform(get("/api/wallets/{id}/balance", walletId)
+						.with(jwt().jwt(j -> j.subject("auth0|ops-admin-1"))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.walletId").value(walletId.toString()));
+
+		mockMvc.perform(get("/api/wallets/{id}/transactions", walletId)
+						.with(jwt().jwt(j -> j.subject("auth0|ops-admin-1"))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN"))))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.items.length()").value(0));
+	}
 }

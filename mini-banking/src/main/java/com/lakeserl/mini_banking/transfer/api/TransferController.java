@@ -141,13 +141,17 @@ public class TransferController {
 			@PathVariable UUID id,
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
+		if (isAdmin(authentication)) {
+			Transfer transfer = orchestrator.findTransfer(id)
+					.orElseThrow(() -> new TransferNotFoundException(id));
+			log.info("ADMIN_AUDIT action=READ_TRANSFER adminId={} transferId={}",
+					resolveAdminActor(jwt, authentication), id);
+			return ResponseEntity.ok(TransferStatusResponse.from(transfer));
+		}
 		UUID userId = requireUserId(jwt);
 		Transfer transfer = orchestrator.findTransfer(id)
 				.orElseThrow(() -> new TransferNotFoundException(id));
-		requireParticipantOrAdmin(transfer, userId, authentication);
-		if (isAdmin(authentication)) {
-			log.info("ADMIN_AUDIT action=READ_TRANSFER adminId={} transferId={}", userId, id);
-		}
+		requireParticipant(transfer, userId);
 		return ResponseEntity.ok(TransferStatusResponse.from(transfer));
 	}
 
@@ -173,10 +177,7 @@ public class TransferController {
 				"User " + userId + " is not authorized to refund transfer " + original.id());
 	}
 
-	private void requireParticipantOrAdmin(Transfer transfer, UUID userId, Authentication auth) {
-		if (isAdmin(auth)) {
-			return;
-		}
+	private void requireParticipant(Transfer transfer, UUID userId) {
 		boolean ownsSource = walletRepository.load(transfer.sourceWalletId())
 				.map(w -> w.ownerId().equals(userId))
 				.orElse(false);
@@ -196,6 +197,13 @@ public class TransferController {
 	private boolean isAdmin(Authentication auth) {
 		return auth != null && auth.getAuthorities().stream()
 				.anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+	}
+
+	private static String resolveAdminActor(Jwt jwt, Authentication auth) {
+		String raw = (jwt != null && jwt.getSubject() != null && !jwt.getSubject().isBlank())
+				? jwt.getSubject()
+				: (auth != null && auth.getName() != null && !auth.getName().isBlank() ? auth.getName() : "unknown");
+		return raw.replace('\r', '_').replace('\n', '_');
 	}
 
 	private UUID requireUserId(Jwt jwt) {

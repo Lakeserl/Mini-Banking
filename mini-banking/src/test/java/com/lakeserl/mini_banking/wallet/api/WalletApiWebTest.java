@@ -451,4 +451,22 @@ class WalletApiWebTest {
 				.andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.error").value("VALIDATION_FAILED"));
 	}
+
+	@Test
+	void lockWalletAllowsAdminWithNonUuidOidcSubject() throws Exception {
+		UUID ownerId = UUID.randomUUID();
+		UUID walletId = Wallet.calculateWalletId(ownerId, Currency.VND);
+		Wallet wallet = Wallet.open(walletId, ownerId, Currency.VND);
+		when(walletRepository.load(walletId)).thenReturn(Optional.of(wallet));
+
+		mockMvc.perform(post("/api/wallets/{id}/lock", walletId)
+						.with(jwt().jwt(j -> j.subject("auth0|ops-admin-1").claim("roles", List.of("ADMIN")))
+								.authorities(new SimpleGrantedAuthority("ROLE_ADMIN")))
+						.contentType(MediaType.APPLICATION_JSON)
+						.content("{\"reason\":\"emergency compliance freeze\"}"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.status").value("LOCKED"));
+
+		verify(walletCommandHandler).lockWallet(walletId, "emergency compliance freeze");
+	}
 }

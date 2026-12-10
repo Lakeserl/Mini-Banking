@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -48,6 +49,8 @@ import com.lakeserl.mini_banking.wallet.infrastructure.WalletRepository;
 import com.lakeserl.mini_banking.withdrawal.command.WithdrawalCommandHandler.ReconcileOutcome;
 import com.lakeserl.mini_banking.withdrawal.domain.Withdrawal;
 import com.lakeserl.mini_banking.withdrawal.domain.WithdrawalStatus;
+import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalConfirmed;
+import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalRequested;
 import com.lakeserl.mini_banking.withdrawal.infrastructure.WithdrawalRepository;
 
 class WithdrawalCommandHandlerUnitTest {
@@ -679,5 +682,22 @@ class WithdrawalCommandHandlerUnitTest {
 				.thenThrow(new RuntimeException("transient gateway timeout"));
 
 		assertThat(handler.reconcilePendingWithdrawal(withdrawalId)).isEqualTo(ReconcileOutcome.UNRESOLVED);
+	}
+
+	@Test
+	void withdrawRejectsShortWhitespacePaddedBankAccountBeforeMatchingLegacyNullHashWithdrawal() {
+		UUID withdrawalId = UUID.randomUUID();
+		UUID walletId = UUID.randomUUID();
+		Money amount = Money.vnd(100_000);
+		Withdrawal legacy = Withdrawal.fromHistory(List.of(
+				new WithdrawalRequested(withdrawalId, walletId, amount, "****", null),
+				new WithdrawalConfirmed(withdrawalId, "BANK-PAY-" + withdrawalId)));
+		legacy.markCommitted();
+		when(withdrawalRepository.load(withdrawalId)).thenReturn(Optional.of(legacy));
+
+		assertThatThrownBy(() -> handler.withdraw(withdrawalId, walletId, amount, "   1   "))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("bankAccount length");
+		verify(withdrawalRepository, never()).load(withdrawalId);
 	}
 }

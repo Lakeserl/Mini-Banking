@@ -294,9 +294,10 @@ class TransferSagaStateStoreUnitTest {
 		store.updateStatus(transferId, TransferStatus.FAILED, "Wallet locked");
 
 		verify(jdbc).update(
-				contains("UPDATE transfer_saga_state"),
+				contains("retry_count = CASE WHEN status = 'INITIATED' AND ? = 'DEBITED' THEN 0 ELSE retry_count END"),
 				eq("FAILED"),
 				eq("Wallet locked"),
+				eq("FAILED"),
 				eq(expectedNow),
 				eq(transferId));
 	}

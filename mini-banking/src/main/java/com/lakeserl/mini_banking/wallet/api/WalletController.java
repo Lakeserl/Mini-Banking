@@ -119,7 +119,7 @@ public class WalletController {
 			@Valid @RequestBody DepositRequest request,
 			@AuthenticationPrincipal Jwt jwt) {
 		UUID userId = requireUserId(jwt);
-		requireOwner(id, userId, false, null);
+		requireOwner(id, userId);
 
 		UUID depositId = DeterministicIds.v5(DEPOSIT_KEY_NAMESPACE, userId + "|" + idempotencyKey);
 		DepositStatus status = depositCommandHandler.deposit(depositId, id,
@@ -135,7 +135,7 @@ public class WalletController {
 			@Valid @RequestBody WithdrawRequest request,
 			@AuthenticationPrincipal Jwt jwt) {
 		UUID userId = requireUserId(jwt);
-		requireOwner(id, userId, false, null);
+		requireOwner(id, userId);
 
 		UUID withdrawalId = DeterministicIds.v5(WITHDRAWAL_KEY_NAMESPACE, userId + "|" + idempotencyKey);
 		WithdrawalStatus status = withdrawalCommandHandler.withdraw(withdrawalId, id,
@@ -150,27 +150,41 @@ public class WalletController {
 			@Valid @RequestBody LockWalletRequest request,
 			@AuthenticationPrincipal Jwt jwt,
 			Authentication authentication) {
-		UUID userId = requireUserId(jwt);
-		Wallet wallet = requireOwner(id, userId, true, authentication);
-
-		walletCommandHandler.lockWallet(id, request.reason());
-		if (!wallet.ownerId().equals(userId)) {
-			log.info("ADMIN_AUDIT action=LOCK_WALLET adminId={} walletId={} ownerId={}",
-					userId, id, wallet.ownerId());
+		if (isAdmin(authentication)) {
+			Wallet wallet = walletRepository.load(id).orElseThrow(() -> new WalletNotFoundException(id));
+			walletCommandHandler.lockWallet(id, request.reason());
+			String actor = resolveAdminActor(jwt, authentication);
+			if (!wallet.ownerId().toString().equals(actor)) {
+				log.info("ADMIN_AUDIT action=LOCK_WALLET adminId={} walletId={} ownerId={}",
+						actor, id, wallet.ownerId());
+			}
+			return ResponseEntity.ok(new LockWalletResponse(id, WalletStatus.LOCKED));
 		}
+
+		UUID userId = requireUserId(jwt);
+		requireOwner(id, userId);
+		walletCommandHandler.lockWallet(id, request.reason());
 		return ResponseEntity.ok(new LockWalletResponse(id, WalletStatus.LOCKED));
 	}
 
-	private Wallet requireOwner(UUID walletId, UUID userId, boolean allowAdmin, Authentication auth) {
+	private Wallet requireOwner(UUID walletId, UUID userId) {
 		Wallet wallet = walletRepository.load(walletId).orElseThrow(() -> new WalletNotFoundException(walletId));
 		if (wallet.ownerId().equals(userId)) {
 			return wallet;
 		}
-		if (allowAdmin && auth != null && auth.getAuthorities().stream()
-				.anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()))) {
-			return wallet;
-		}
 		throw new AccessDeniedException("User " + userId + " is not authorized to access wallet " + walletId);
+	}
+
+	private static boolean isAdmin(Authentication auth) {
+		return auth != null && auth.getAuthorities().stream()
+				.anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+	}
+
+	private static String resolveAdminActor(Jwt jwt, Authentication auth) {
+		String raw = (jwt != null && jwt.getSubject() != null && !jwt.getSubject().isBlank())
+				? jwt.getSubject()
+				: (auth != null && auth.getName() != null && !auth.getName().isBlank() ? auth.getName() : "unknown");
+		return raw.replace('\r', '_').replace('\n', '_');
 	}
 
 	private UUID requireUserId(Jwt jwt) {

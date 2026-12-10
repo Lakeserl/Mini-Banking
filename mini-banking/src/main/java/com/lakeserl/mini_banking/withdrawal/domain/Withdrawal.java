@@ -27,6 +27,8 @@ import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalRequested;
 public final class Withdrawal extends AggregateRoot {
 
 	public static final long MAX_SINGLE_WITHDRAWAL_VND = 50_000_000L;
+	public static final int MIN_BANK_ACCOUNT_LENGTH = 4;
+	public static final int MAX_BANK_ACCOUNT_LENGTH = 64;
 	public static final int MIN_PEPPER_BYTES = 32;
 	public static final String ACCOUNT_HASH_PREFIX = "v1:";
 
@@ -60,6 +62,16 @@ public final class Withdrawal extends AggregateRoot {
 			throw new IllegalArgumentException("bankAccount must not be blank");
 		}
 		return trimmed;
+	}
+
+	public static void validateBankAccountLength(String normalizedAccount) {
+		Objects.requireNonNull(normalizedAccount, "normalizedAccount must not be null");
+		if (normalizedAccount.length() < MIN_BANK_ACCOUNT_LENGTH
+				|| normalizedAccount.length() > MAX_BANK_ACCOUNT_LENGTH) {
+			throw new IllegalArgumentException(
+					"bankAccount length after trimming must be between " + MIN_BANK_ACCOUNT_LENGTH
+							+ " and " + MAX_BANK_ACCOUNT_LENGTH + " characters");
+		}
 	}
 
 	public static String maskAccount(String bankAccount) {
@@ -125,6 +137,7 @@ public final class Withdrawal extends AggregateRoot {
 		Objects.requireNonNull(walletId, "walletId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		String normalizedAccount = normalizeBankAccount(bankAccount);
+		validateBankAccountLength(normalizedAccount);
 		String maskedAccount = maskAccount(normalizedAccount);
 		if (amount.currency() != Currency.VND) {
 			throw new IllegalArgumentException("Unsupported withdrawal currency: " + amount.currency());
