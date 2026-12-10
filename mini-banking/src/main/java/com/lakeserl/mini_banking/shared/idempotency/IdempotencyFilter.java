@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -99,7 +100,18 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 			return;
 		}
 
-		String key = request.getHeader(HEADER);
+		Enumeration<String> headerValues = request.getHeaders(HEADER);
+		if (headerValues == null || !headerValues.hasMoreElements()) {
+			writeJsonError(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY",
+					"Header Idempotency-Key is required and must be at most 100 characters");
+			return;
+		}
+		String key = headerValues.nextElement();
+		if (headerValues.hasMoreElements()) {
+			writeJsonError(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY",
+					"Duplicate Idempotency-Key header is not allowed");
+			return;
+		}
 		if (key == null || key.isBlank() || key.length() > MAX_KEY_LENGTH) {
 			writeJsonError(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_IDEMPOTENCY_KEY",
 					"Header Idempotency-Key is required and must be at most 100 characters");

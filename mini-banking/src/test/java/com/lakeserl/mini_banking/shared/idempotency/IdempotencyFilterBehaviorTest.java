@@ -323,4 +323,23 @@ class IdempotencyFilterBehaviorTest {
 			verify(idempotencyService, never()).complete(eq(userId), eq(key), any(), anyInt(), anyString());
 		}
 	}
+
+	@Test
+	void duplicateIdempotencyKeyHeaderReturns400WithoutCallingServiceOrChain() throws Exception {
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/transfers");
+		request.addHeader(IdempotencyFilter.HEADER, "k1");
+		request.addHeader(IdempotencyFilter.HEADER, "k2");
+		request.setContent("{\"amount\":100000}".getBytes(StandardCharsets.UTF_8));
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		FilterChain chain = mock(FilterChain.class);
+
+		filter.doFilter(request, response, chain);
+
+		assertThat(response.getStatus()).isEqualTo(400);
+		assertThat(response.getContentAsString())
+				.contains("INVALID_IDEMPOTENCY_KEY")
+				.contains("Duplicate Idempotency-Key");
+		verify(idempotencyService, never()).begin(any(), anyString(), anyString());
+		verify(chain, never()).doFilter(any(), any());
+	}
 }
