@@ -28,6 +28,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository.ClearingTxNet;
 import com.lakeserl.mini_banking.query.api.QueryRepository;
+import com.lakeserl.mini_banking.query.api.QueryRepository.FirstUnprojectedWalletEvent;
 import com.lakeserl.mini_banking.query.api.QueryRepository.WalletBalanceRow;
 import com.lakeserl.mini_banking.query.api.QueryRepository.WalletEventSummary;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService;
@@ -319,6 +320,19 @@ public class InternalReconciliationService {
 			List<UUID> batchIds = eventBatch.stream().map(WalletEventSummary::walletId).toList();
 			Map<UUID, WalletBalanceRow> projectedById = queryRepository.findBalancesByIds(batchIds);
 
+			Map<UUID, Long> laggedAfterVersion = new LinkedHashMap<>();
+			for (WalletEventSummary summary : eventBatch) {
+				WalletBalanceRow projected = projectedById.get(summary.walletId());
+				if (projected == null) {
+					laggedAfterVersion.put(summary.walletId(), 0L);
+				} else if (projected.version() < summary.maxVersion()) {
+					laggedAfterVersion.put(summary.walletId(), projected.version());
+				}
+			}
+			Map<UUID, FirstUnprojectedWalletEvent> firstUnprojectedById = laggedAfterVersion.isEmpty()
+					? Map.of()
+					: queryRepository.findFirstUnprojectedWalletEvents(laggedAfterVersion);
+
 			for (WalletEventSummary summary : eventBatch) {
 				if (hasReachedBudget(inspected, auditStartedAt)) {
 					truncated = true;
@@ -329,9 +343,14 @@ public class InternalReconciliationService {
 				seenEventWalletIds.add(walletId);
 				WalletBalanceRow projected = projectedById.get(walletId);
 				if (projected == null) {
-					if (!summary.maxOccurredAt().isAfter(lagCutoff)) {
+					FirstUnprojectedWalletEvent firstUnprojected = (firstUnprojectedById != null)
+							? firstUnprojectedById.get(walletId)
+							: null;
+					Instant lagAnchor = (firstUnprojected != null) ? firstUnprojected.occurredAt()
+							: summary.maxOccurredAt();
+					if (!lagAnchor.isAfter(lagCutoff)) {
 						issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
-								missingInProjectionDetails(summary)));
+								missingInProjectionDetails(summary, firstUnprojected)));
 					}
 					continue;
 				}
@@ -341,9 +360,14 @@ public class InternalReconciliationService {
 					continue;
 				}
 				if (projected.version() < summary.maxVersion()) {
-					if (!summary.maxOccurredAt().isAfter(lagCutoff)) {
+					FirstUnprojectedWalletEvent firstUnprojected = (firstUnprojectedById != null)
+							? firstUnprojectedById.get(walletId)
+							: null;
+					Instant lagAnchor = (firstUnprojected != null) ? firstUnprojected.occurredAt()
+							: summary.maxOccurredAt();
+					if (!lagAnchor.isAfter(lagCutoff)) {
 						issues.add(new DetectedIssue(BALANCE_MISMATCH_KEY_PREFIX + walletId,
-								versionLagDetails(summary, projected)));
+								versionLagDetails(summary, projected, firstUnprojected)));
 					}
 					continue;
 				}
@@ -438,12 +462,17 @@ public class InternalReconciliationService {
 		return tx.execute(status -> action.get());
 	}
 
-	private static Map<String, Object> missingInProjectionDetails(WalletEventSummary summary) {
+	private static Map<String, Object> missingInProjectionDetails(WalletEventSummary summary,
+			FirstUnprojectedWalletEvent firstUnprojected) {
 		Map<String, Object> details = new LinkedHashMap<>();
 		details.put("walletId", summary.walletId().toString());
 		details.put("reason", "MISSING_IN_PROJECTION");
 		details.put("eventVersion", summary.maxVersion());
 		details.put("lastEventOccurredAt", summary.maxOccurredAt().toString());
+		if (firstUnprojected != null) {
+			details.put("firstUnprojectedVersion", firstUnprojected.version());
+			details.put("firstUnprojectedOccurredAt", firstUnprojected.occurredAt().toString());
+		}
 		return details;
 	}
 
@@ -456,13 +485,18 @@ public class InternalReconciliationService {
 		return details;
 	}
 
-	private static Map<String, Object> versionLagDetails(WalletEventSummary summary, WalletBalanceRow projected) {
+	private static Map<String, Object> versionLagDetails(WalletEventSummary summary, WalletBalanceRow projected,
+			FirstUnprojectedWalletEvent firstUnprojected) {
 		Map<String, Object> details = new LinkedHashMap<>();
 		details.put("walletId", summary.walletId().toString());
 		details.put("reason", "PROJECTION_VERSION_LAG");
 		details.put("projectedVersion", projected.version());
 		details.put("eventVersion", summary.maxVersion());
 		details.put("lastEventOccurredAt", summary.maxOccurredAt().toString());
+		if (firstUnprojected != null) {
+			details.put("firstUnprojectedVersion", firstUnprojected.version());
+			details.put("firstUnprojectedOccurredAt", firstUnprojected.occurredAt().toString());
+		}
 		return details;
 	}
 
@@ -511,6 +545,11 @@ public class InternalReconciliationService {
 		for (UUID txId : snapshot.staleIds()) {
 			long actualNet = snapshot.ledgerNetByTx().getOrDefault(txId, 0L);
 			TransferSagaSummary saga = snapshot.sagaByTx().get(txId);
+			if (saga != null
+					&& (saga.status() == TransferStatus.COMPLETED || saga.status() == TransferStatus.REVERSED)
+					&& saga.updatedAt().isAfter(cutoff)) {
+				continue;
+			}
 			long expectedNet = expectedClearingAmount(saga);
 			if (actualNet != expectedNet) {
 				String sagaStatus = (saga != null) ? saga.status().name() : "MISSING";

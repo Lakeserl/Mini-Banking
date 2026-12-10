@@ -570,6 +570,77 @@ class InternalReconciliationServiceUnitTest {
 				.tag("type", "internal").counter().count()).isEqualTo(1.0);
 	}
 
+	@Test
+	void skipsClearingIssueWhenCompletedOrReversedSagaUpdatedWithinGraceWindow() {
+		UUID txCompletedRecent = UUID.randomUUID();
+		UUID txReversedRecent = UUID.randomUUID();
+		UUID txCompletedStale = UUID.randomUUID();
+		Instant stale = NOW.minusSeconds(400);
+		Instant recent = NOW.minusSeconds(5);
+
+		when(ledgerQuery.findStaleNonZeroClearingTransactions(anyString(), any())).thenReturn(List.of(
+				new ClearingTxNet(txCompletedRecent, 100_000L, stale),
+				new ClearingTxNet(txReversedRecent, 50_000L, stale),
+				new ClearingTxNet(txCompletedStale, 75_000L, stale)));
+		when(ledgerQuery.accountNetCreditMinusDebitByTransactions(anyString(), anyCollection())).thenReturn(Map.of(
+				txCompletedRecent, 100_000L,
+				txReversedRecent, 50_000L,
+				txCompletedStale, 75_000L));
+		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of(
+				txCompletedRecent, sagaSummary(txCompletedRecent, 100_000L, TransferStatus.COMPLETED, recent),
+				txReversedRecent, sagaSummary(txReversedRecent, 50_000L, TransferStatus.REVERSED, recent),
+				txCompletedStale, sagaSummary(txCompletedStale, 75_000L, TransferStatus.COMPLETED, stale)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		InternalReconciliationService.ReconciliationRunResult result = service.run();
+
+		assertThat(result.issuesOpened()).isEqualTo(1);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
+				eq("CLEARING_NON_ZERO:TX:" + txCompletedStale), anyString(), eq(NOW));
+		verify(issueRepository, never()).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
+				eq("CLEARING_NON_ZERO:TX:" + txCompletedRecent), anyString(), any());
+		verify(issueRepository, never()).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
+				eq("CLEARING_NON_ZERO:TX:" + txReversedRecent), anyString(), any());
+	}
+
+	@Test
+	void detectsMissingOrLaggedProjectionOnActiveWalletUsingFirstUnprojectedEventOccurredAt() {
+		UUID owner = UUID.randomUUID();
+		UUID wMissingActive = UUID.fromString("00000000-0000-0000-0000-000000000051");
+		UUID wLagActive = UUID.fromString("00000000-0000-0000-0000-000000000052");
+		UUID wFreshLag = UUID.fromString("00000000-0000-0000-0000-000000000053");
+		Instant fresh = NOW.minusSeconds(30);
+		Instant veryOld = NOW.minusSeconds(3600);
+
+		when(queryRepository.findWalletEventSummariesBatch(null, InternalReconciliationService.DEFAULT_WALLET_BATCH_SIZE))
+				.thenReturn(List.of(
+						new WalletEventSummary(wMissingActive, 500L, fresh),
+						new WalletEventSummary(wLagActive, 500L, fresh),
+						new WalletEventSummary(wFreshLag, 500L, fresh)));
+		when(queryRepository.findBalancesByIds(anyCollection())).thenReturn(Map.of(
+				wLagActive, new WalletBalanceRow(wLagActive, owner, "VND", 0L, "ACTIVE", 10L, veryOld),
+				wFreshLag, new WalletBalanceRow(wFreshLag, owner, "VND", 0L, "ACTIVE", 499L, fresh)));
+		when(queryRepository.findFirstUnprojectedWalletEvents(Map.of(
+				wMissingActive, 0L,
+				wLagActive, 10L,
+				wFreshLag, 499L)))
+				.thenReturn(Map.of(
+						wMissingActive, new QueryRepository.FirstUnprojectedWalletEvent(wMissingActive, 1L, veryOld),
+						wLagActive, new QueryRepository.FirstUnprojectedWalletEvent(wLagActive, 11L, veryOld),
+						wFreshLag, new QueryRepository.FirstUnprojectedWalletEvent(wFreshLag, 500L, fresh)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		InternalReconciliationService.ReconciliationRunResult result = service.run();
+
+		assertThat(result.issuesOpened()).isEqualTo(2);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BALANCE_MISMATCH),
+				eq("BALANCE_MISMATCH:" + wMissingActive), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BALANCE_MISMATCH),
+				eq("BALANCE_MISMATCH:" + wLagActive), anyString(), eq(NOW));
+		verify(issueRepository, never()).openIfAbsent(eq(ReconciliationIssueType.BALANCE_MISMATCH),
+				eq("BALANCE_MISMATCH:" + wFreshLag), anyString(), any());
+	}
+
 	private static TransferSagaSummary sagaSummary(UUID id, long amount, TransferStatus status, Instant ts) {
 		return new TransferSagaSummary(id, UUID.randomUUID(), UUID.randomUUID(), amount, Currency.VND,
 				TransferType.STANDARD, null, status, 0, null, ts, ts);

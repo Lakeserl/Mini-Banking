@@ -38,6 +38,9 @@ public class QueryRepository {
 	public record WalletEventSummary(UUID walletId, long maxVersion, Instant maxOccurredAt) {
 	}
 
+	public record FirstUnprojectedWalletEvent(UUID walletId, long version, Instant occurredAt) {
+	}
+
 	public record TransactionHistoryRow(long id, UUID transactionId, UUID walletId, String txType, String direction,
 			long amount, String currency, String status, UUID counterpartWalletId, String counterpartLabel,
 			String bankReference, UUID originalTransferId, String failureReason, Instant occurredAt,
@@ -116,6 +119,19 @@ public class QueryRepository {
 			FROM events
 			WHERE aggregate_type = 'Wallet'
 			  AND aggregate_id = ANY(?)
+			""";
+
+	private static final String SELECT_FIRST_UNPROJECTED_WALLET_EVENTS_SQL = """
+			SELECT DISTINCT ON (e.aggregate_id)
+			       e.aggregate_id AS wallet_id,
+			       e.version AS first_version,
+			       e.occurred_at AS first_occurred_at
+			FROM unnest(?::uuid[], ?::bigint[]) AS req(wallet_id, after_version)
+			JOIN events e
+			  ON e.aggregate_type = 'Wallet'
+			 AND e.aggregate_id = req.wallet_id
+			 AND e.version > req.after_version
+			ORDER BY e.aggregate_id ASC, e.version ASC
 			""";
 
 	private static final String SELECT_TX_FIRST_PAGE_SQL = """
@@ -270,6 +286,11 @@ public class QueryRepository {
 			rs.getLong("max_version"),
 			rs.getObject("max_occurred_at", OffsetDateTime.class).toInstant());
 
+	private static final RowMapper<FirstUnprojectedWalletEvent> FIRST_UNPROJECTED_WALLET_EVENT_MAPPER = (rs, i) -> new FirstUnprojectedWalletEvent(
+			rs.getObject("wallet_id", UUID.class),
+			rs.getLong("first_version"),
+			rs.getObject("first_occurred_at", OffsetDateTime.class).toInstant());
+
 	private static final RowMapper<TransactionHistoryRow> TX_MAPPER = (rs, i) -> new TransactionHistoryRow(
 			rs.getLong("id"),
 			rs.getObject("transaction_id", UUID.class),
@@ -369,6 +390,33 @@ public class QueryRepository {
 			return ps;
 		}, (rs, i) -> rs.getObject("aggregate_id", UUID.class));
 		return new LinkedHashSet<>(rows);
+	}
+
+	public Map<UUID, FirstUnprojectedWalletEvent> findFirstUnprojectedWalletEvents(
+			Map<UUID, Long> afterVersionByWalletId) {
+		Objects.requireNonNull(afterVersionByWalletId, "afterVersionByWalletId");
+		if (afterVersionByWalletId.isEmpty()) {
+			return Map.of();
+		}
+		UUID[] idArray = new UUID[afterVersionByWalletId.size()];
+		Long[] afterVersionArray = new Long[afterVersionByWalletId.size()];
+		int idx = 0;
+		for (Map.Entry<UUID, Long> entry : afterVersionByWalletId.entrySet()) {
+			idArray[idx] = Objects.requireNonNull(entry.getKey(), "walletId");
+			afterVersionArray[idx] = Objects.requireNonNull(entry.getValue(), "afterVersion");
+			idx++;
+		}
+		List<FirstUnprojectedWalletEvent> rows = jdbc.query(conn -> {
+			var ps = conn.prepareStatement(SELECT_FIRST_UNPROJECTED_WALLET_EVENTS_SQL);
+			ps.setArray(1, conn.createArrayOf("uuid", idArray));
+			ps.setArray(2, conn.createArrayOf("bigint", afterVersionArray));
+			return ps;
+		}, FIRST_UNPROJECTED_WALLET_EVENT_MAPPER);
+		Map<UUID, FirstUnprojectedWalletEvent> result = new LinkedHashMap<>();
+		for (FirstUnprojectedWalletEvent row : rows) {
+			result.put(row.walletId(), row);
+		}
+		return result;
 	}
 
 	public List<TransactionHistoryRow> findTransactions(UUID walletId, Cursor cursor, int fetchSize) {

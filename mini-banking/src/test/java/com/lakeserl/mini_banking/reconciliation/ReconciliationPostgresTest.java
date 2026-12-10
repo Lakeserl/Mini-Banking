@@ -328,9 +328,13 @@ class ReconciliationPostgresTest {
 		futureClockAudit.run();
 
 		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletMissing))
-				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("MISSING_IN_PROJECTION"));
+				.singleElement().satisfies(i -> assertThat(i.detailsJson())
+						.contains("MISSING_IN_PROJECTION")
+						.contains("\"firstUnprojectedVersion\": 1"));
 		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletLag))
-				.singleElement().satisfies(i -> assertThat(i.detailsJson()).contains("PROJECTION_VERSION_LAG"));
+				.singleElement().satisfies(i -> assertThat(i.detailsJson())
+						.contains("PROJECTION_VERSION_LAG")
+						.contains("\"firstUnprojectedVersion\": 2"));
 
 		// 3. Fix walletDrift -> next run auto-resolves as SYSTEM_RECONCILIATION (also writes AFTER read-only TX closes)
 		jdbc.update("UPDATE wallet_balances SET balance = 300000, status = 'ACTIVE' WHERE wallet_id = ?", walletDrift);
