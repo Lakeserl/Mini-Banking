@@ -185,4 +185,30 @@ class DepositTest {
 		assertThat(replayed.amount()).isEqualTo(legacyHuge);
 		assertThat(replayed.status()).isEqualTo(DepositStatus.CONFIRMED);
 	}
+
+	@ParameterizedTest
+	@ValueSource(strings = {
+			"BANK-PAY-00000000-0000-0000-0000-000000000001",
+			"bank-pay-123",
+			"Bank-Pay-abc"
+	})
+	void requestRejectsReservedPayoutBankReferencePrefix(String reservedRef) {
+		assertThatThrownBy(() -> Deposit.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), reservedRef))
+				.isInstanceOf(IllegalArgumentException.class)
+				.hasMessageContaining("BANK-PAY-");
+	}
+
+	@Test
+	void requestAllowsNonReservedSimilarPrefixesAndReplaysLegacyHistory() {
+		Deposit valid1 = Deposit.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "BANK-PAY");
+		Deposit valid2 = Deposit.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "MY-BANK-PAY-1");
+		assertThat(valid1.bankReference()).isEqualTo("BANK-PAY");
+		assertThat(valid2.bankReference()).isEqualTo("MY-BANK-PAY-1");
+
+		UUID depositId = UUID.randomUUID();
+		Deposit legacy = Deposit.fromHistory(List.of(
+				new DepositRequested(depositId, UUID.randomUUID(), Money.vnd(10_000), "BANK-PAY-legacy"),
+				new DepositConfirmed(depositId)));
+		assertThat(legacy.status()).isEqualTo(DepositStatus.CONFIRMED);
+	}
 }

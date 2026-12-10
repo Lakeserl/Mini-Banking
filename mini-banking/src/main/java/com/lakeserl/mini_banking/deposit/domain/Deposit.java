@@ -25,6 +25,7 @@ public final class Deposit extends AggregateRoot {
 	public static final long MAX_SINGLE_DEPOSIT_VND = 50_000_000L;
 
 	private static final Pattern BANK_REFERENCE_PATTERN = Pattern.compile("\\A[A-Za-z0-9._-]{1,100}\\z");
+	private static final String RESERVED_PAYOUT_REFERENCE_PREFIX = "BANK-PAY-";
 	private static final UUID EVENT_ID_NAMESPACE = UUID.fromString("4a6e2d1b-9c31-4f8b-8a05-2d9f7b4c1e31");
 
 	private UUID depositId;
@@ -51,6 +52,11 @@ public final class Deposit extends AggregateRoot {
 			throw new IllegalArgumentException(
 					"bankReference must be 1.." + MAX_BANK_REFERENCE_LENGTH
 							+ " ASCII letters, digits, '.', '_', or '-'");
+		}
+		if (bankReference.regionMatches(true, 0, RESERVED_PAYOUT_REFERENCE_PREFIX, 0,
+				RESERVED_PAYOUT_REFERENCE_PREFIX.length())) {
+			throw new IllegalArgumentException(
+					"bankReference must not start with reserved prefix " + RESERVED_PAYOUT_REFERENCE_PREFIX);
 		}
 		if (amount.currency() != Currency.VND) {
 			throw new IllegalArgumentException("Unsupported deposit currency: " + amount.currency());

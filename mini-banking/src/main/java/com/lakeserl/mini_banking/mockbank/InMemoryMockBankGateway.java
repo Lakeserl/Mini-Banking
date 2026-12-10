@@ -91,6 +91,9 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 		if (bankReference.isBlank()) {
 			throw new IllegalArgumentException("bankReference must not be blank");
 		}
+		if (MockBankDecisionRules.isReservedPayoutReference(bankReference)) {
+			return DepositVerificationResult.rejected(MockBankDecisionRules.CONFLICT_REASON);
+		}
 		BankTransaction tx = transactions.compute(bankReference, (ref, existing) -> {
 			if (existing != null && (MockBankDecisionRules.isTerminalStatus(existing.status())
 					|| !MockBankDecisionRules.matchesTransaction(existing, "DEPOSIT", depositId, amount))) {
@@ -126,7 +129,8 @@ public class InMemoryMockBankGateway implements MockBankGateway {
 	@Override
 	public Optional<BankTransaction> findPayout(UUID withdrawalId) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
-		return findTransaction(MockBankDecisionRules.payoutBankReference(withdrawalId));
+		return findTransaction(MockBankDecisionRules.payoutBankReference(withdrawalId))
+				.filter(tx -> "PAYOUT".equals(tx.type()));
 	}
 
 	@Override

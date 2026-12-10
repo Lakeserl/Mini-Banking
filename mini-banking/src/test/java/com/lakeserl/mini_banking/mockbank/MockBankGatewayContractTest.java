@@ -160,4 +160,42 @@ class MockBankGatewayContractTest {
 		assertThat(gateway.payout(withdrawalId, Money.vnd(999_000), "97043612345678").status())
 				.isEqualTo(PayoutStatus.REJECTED);
 	}
+
+	@Test
+	void verifyDepositRejectsReservedPayoutPrefixWithoutClaimingKeyAndFindPayoutIgnoresDepositRows() {
+		assertReservedPayoutPrefixCannotBePreClaimed(inMemoryGateway);
+		assertReservedPayoutPrefixCannotBePreClaimed(postgresGateway);
+
+		// Defense-in-depth: even if a legacy DEPOSIT row exists under BANK-PAY-<id>, findPayout must ignore it
+		UUID legacyId = UUID.randomUUID();
+		String legacyRef = MockBankDecisionRules.payoutBankReference(legacyId);
+		inMemoryGateway.recordDepositTransaction(legacyRef, UUID.randomUUID(), Money.vnd(1_000),
+				VerificationStatus.SUCCESS, FIXED_NOW);
+		assertThat(inMemoryGateway.findPayout(legacyId)).isEmpty();
+
+		jdbc.update("""
+				INSERT INTO mock_bank_transactions (bank_reference, tx_type, transaction_id, amount, currency, status, reason, recorded_at)
+				VALUES (?, 'DEPOSIT', ?, 1000, 'VND', 'SUCCESS', NULL, ?)
+				""", legacyRef, UUID.randomUUID(), OffsetDateTime.ofInstant(FIXED_NOW, ZoneOffset.UTC));
+		assertThat(postgresGateway.findPayout(legacyId)).isEmpty();
+	}
+
+	private void assertReservedPayoutPrefixCannotBePreClaimed(MockBankGateway gateway) {
+		UUID futureWithdrawalId = UUID.randomUUID();
+		String reservedRef = MockBankDecisionRules.payoutBankReference(futureWithdrawalId);
+
+		DepositVerificationResult upperAttempt = gateway.verifyDeposit(UUID.randomUUID(), Money.vnd(1_000), reservedRef);
+		assertThat(upperAttempt.status()).isEqualTo(VerificationStatus.REJECTED);
+		assertThat(upperAttempt.reason()).isEqualTo(MockBankDecisionRules.CONFLICT_REASON);
+		assertThat(gateway.findTransaction(reservedRef)).isEmpty();
+
+		DepositVerificationResult lowerAttempt = gateway.verifyDeposit(
+				UUID.randomUUID(), Money.vnd(1_000), "bank-pay-" + futureWithdrawalId);
+		assertThat(lowerAttempt.status()).isEqualTo(VerificationStatus.REJECTED);
+		assertThat(gateway.findTransaction("bank-pay-" + futureWithdrawalId)).isEmpty();
+
+		PayoutResult payout = gateway.payout(futureWithdrawalId, Money.vnd(100_000), "97043612345678");
+		assertThat(payout.status()).isEqualTo(PayoutStatus.SUCCESS);
+		assertThat(payout.bankReference()).isEqualTo(reservedRef);
+	}
 }

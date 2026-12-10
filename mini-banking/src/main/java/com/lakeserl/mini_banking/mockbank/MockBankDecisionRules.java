@@ -15,13 +15,19 @@ import com.lakeserl.mini_banking.withdrawal.domain.Withdrawal;
 final class MockBankDecisionRules {
 
 	static final String CONFLICT_REASON = "Bank reference belongs to a different transaction";
+	static final String PAYOUT_REFERENCE_PREFIX = "BANK-PAY-";
 
 	private MockBankDecisionRules() {
 	}
 
 	static String payoutBankReference(UUID withdrawalId) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
-		return "BANK-PAY-" + withdrawalId;
+		return PAYOUT_REFERENCE_PREFIX + withdrawalId;
+	}
+
+	static boolean isReservedPayoutReference(String bankReference) {
+		return bankReference != null && bankReference.regionMatches(true, 0, PAYOUT_REFERENCE_PREFIX, 0,
+				PAYOUT_REFERENCE_PREFIX.length());
 	}
 
 	static boolean isTerminalStatus(String status) {

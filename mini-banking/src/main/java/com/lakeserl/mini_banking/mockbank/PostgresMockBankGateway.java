@@ -53,6 +53,12 @@ public class PostgresMockBankGateway implements MockBankGateway {
 			WHERE bank_reference = ?
 			""";
 
+	private static final String SELECT_PAYOUT_BY_REF_SQL = """
+			SELECT bank_reference, tx_type, transaction_id, amount, currency, status, reason, recorded_at
+			FROM mock_bank_transactions
+			WHERE bank_reference = ? AND tx_type = 'PAYOUT'
+			""";
+
 	private static final String SELECT_STATEMENT_SQL = """
 			SELECT bank_reference, tx_type, transaction_id, amount, currency, status, recorded_at
 			FROM mock_bank_transactions
@@ -103,6 +109,9 @@ public class PostgresMockBankGateway implements MockBankGateway {
 		if (bankReference.isBlank()) {
 			throw new IllegalArgumentException("bankReference must not be blank");
 		}
+		if (MockBankDecisionRules.isReservedPayoutReference(bankReference)) {
+			return DepositVerificationResult.rejected(MockBankDecisionRules.CONFLICT_REASON);
+		}
 		DepositVerificationResult decision = MockBankDecisionRules.depositResult(VerificationStatus.SUCCESS, bankReference);
 		BankTransaction stored = persistAndRead(bankReference, "DEPOSIT", depositId, amount,
 				decision.status().name(), decision.reason());
@@ -123,7 +132,8 @@ public class PostgresMockBankGateway implements MockBankGateway {
 	@Override
 	public Optional<BankTransaction> findPayout(UUID withdrawalId) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
-		return findTransaction(MockBankDecisionRules.payoutBankReference(withdrawalId));
+		return jdbc.query(SELECT_PAYOUT_BY_REF_SQL, TX_MAPPER,
+				MockBankDecisionRules.payoutBankReference(withdrawalId)).stream().findFirst();
 	}
 
 	@Override
