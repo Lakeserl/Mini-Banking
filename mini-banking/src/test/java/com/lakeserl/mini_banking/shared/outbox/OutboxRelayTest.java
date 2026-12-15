@@ -8,9 +8,15 @@ import static org.mockito.Mockito.when;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.junit.jupiter.api.BeforeEach;
@@ -185,5 +191,52 @@ class OutboxRelayTest {
 
 		List<Long> remainingIds = jdbc.queryForList("SELECT id FROM outbox ORDER BY id", Long.class);
 		assertThat(remainingIds).containsExactly(ids.get(2), ids.get(3));
+	}
+
+	@Test
+	void concurrentRelayInstancesSerializeViaAdvisoryLockPreservingOrder() throws Exception {
+		List<Long> ids = insertRows(2);
+		List<Long> publishedOrder = Collections.synchronizedList(new ArrayList<>());
+		CountDownLatch firstRowPublishing = new CountDownLatch(1);
+		CountDownLatch releaseFirstRow = new CountDownLatch(1);
+
+		OutboxPublisher blockingPublisher = message -> {
+			if (message.id() == ids.get(0)) {
+				firstRowPublishing.countDown();
+				try {
+					if (!releaseFirstRow.await(10, TimeUnit.SECONDS)) {
+						throw new AssertionError("Timed out waiting to release first outbox row");
+					}
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new AssertionError(e);
+				}
+			}
+			publishedOrder.add(message.id());
+		};
+
+		// Batch size 1 leaves row 2 unlocked at row level; only the advisory lock prevents replica 2 from
+		// publishing row 2 ahead of row 1.
+		OutboxRelay replica1 = new OutboxRelay(jdbc, tx, blockingPublisher, 1);
+		OutboxRelay replica2 = new OutboxRelay(jdbc, tx, message -> publishedOrder.add(message.id()), 10);
+
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<Integer> replica1Future = pool.submit(replica1::relayOnce);
+			assertThat(firstRowPublishing.await(10, TimeUnit.SECONDS)).isTrue();
+
+			Future<Integer> replica2WhileLocked = pool.submit(replica2::relayOnce);
+			assertThat(replica2WhileLocked.get(10, TimeUnit.SECONDS)).isZero();
+
+			releaseFirstRow.countDown();
+			assertThat(replica1Future.get(10, TimeUnit.SECONDS)).isEqualTo(1);
+			assertThat(replica2.relayOnce()).isEqualTo(1);
+		} finally {
+			releaseFirstRow.countDown();
+			pool.shutdownNow();
+		}
+
+		assertThat(publishedOrder).containsExactlyElementsOf(ids);
+		assertThat(unpublishedCount()).isZero();
 	}
 }

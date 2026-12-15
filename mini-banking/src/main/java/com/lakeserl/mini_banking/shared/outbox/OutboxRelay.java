@@ -21,8 +21,9 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 /**
- * Single-replica outbox relay (ADR-004): publishes unpublished rows in id order and stops at the first failure
- * so per-aggregate ordering is never broken. Delivery is at-least-once.
+ * Single-leader outbox relay (ADR-004): acquires a transaction-scoped PostgreSQL advisory lock so at most one
+ * replica publishes unpublished rows in id order at a time, stopping at the first failure so per-aggregate
+ * ordering is never broken across multi-replica deployments. Delivery is at-least-once.
  */
 @Component
 @ConditionalOnProperty(name = "outbox.relay.enabled", havingValue = "true", matchIfMissing = true)
@@ -30,10 +31,14 @@ public class OutboxRelay {
 
 	private static final Logger log = LoggerFactory.getLogger(OutboxRelay.class);
 
+	static final long OUTBOX_RELAY_ADVISORY_LOCK_KEY = 7283910465192837466L;
+
+	private static final String TRY_ADVISORY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(?)";
+
 	private static final String SELECT_PENDING = """
 			SELECT id, event_id, aggregate_id, aggregate_type, event_type, payload::text AS payload, created_at,
 			       aggregate_version
-			FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED
+			FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT ? FOR UPDATE
 			""";
 
 	private static final String DELETE_EXPIRED_PUBLISHED = """
@@ -102,6 +107,11 @@ public class OutboxRelay {
 	int relayOnce() {
 		AtomicInteger published = new AtomicInteger();
 		tx.executeWithoutResult(status -> {
+			Boolean acquired = jdbc.queryForObject(TRY_ADVISORY_LOCK_SQL, Boolean.class,
+					OUTBOX_RELAY_ADVISORY_LOCK_KEY);
+			if (!Boolean.TRUE.equals(acquired)) {
+				return;
+			}
 			List<OutboxMessage> pending = jdbc.query(SELECT_PENDING, (rs, i) -> new OutboxMessage(rs.getLong("id"),
 					rs.getObject("event_id", UUID.class), rs.getObject("aggregate_id", UUID.class),
 					rs.getString("aggregate_type"), rs.getString("event_type"), rs.getString("payload"),
