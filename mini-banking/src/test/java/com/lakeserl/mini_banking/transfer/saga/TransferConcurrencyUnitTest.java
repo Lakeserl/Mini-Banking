@@ -287,6 +287,10 @@ class TransferConcurrencyUnitTest {
 		private final Map<UUID, TransferSagaSummary> rows = new ConcurrentHashMap<>();
 		private final Map<UUID, Object> walletAdvisoryLocks = new ConcurrentHashMap<>();
 		private final Set<UUID> activeRefundOriginals = ConcurrentHashMap.newKeySet();
+		private record Lease(UUID token, Instant expiresAt) {
+		}
+
+		private final ConcurrentHashMap<UUID, Lease> leases = new ConcurrentHashMap<>();
 		private final Clock clock;
 
 		ThreadSafeInMemorySagaStateStore(Clock clock) {
@@ -333,18 +337,111 @@ class TransferConcurrencyUnitTest {
 						&& (status == TransferStatus.FAILED || status == TransferStatus.REVERSED)) {
 					activeRefundOriginals.remove(existing.originalTransferId());
 				}
+				if (status.isTerminal()) {
+					leases.remove(transferId);
+				}
+				int nextRetryCount = (existing.status() == TransferStatus.INITIATED && status == TransferStatus.DEBITED)
+						? 0
+						: existing.retryCount();
 				return new TransferSagaSummary(existing.transferId(), existing.sourceWalletId(),
 						existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
-						existing.originalTransferId(), status, existing.retryCount(), failureReason,
+						existing.originalTransferId(), status, nextRetryCount, failureReason,
 						existing.createdAt(), clock.instant());
 			});
 		}
 
 		@Override
+		public synchronized Optional<UUID> tryAcquireLease(UUID transferId, Duration leaseDuration) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant now = clock.instant();
+			if (existing == null || existing.status().isTerminal()) {
+				return Optional.empty();
+			}
+			Lease active = leases.get(transferId);
+			if (active != null && active.expiresAt().isAfter(now)) {
+				return Optional.empty();
+			}
+			UUID token = UUID.randomUUID();
+			leases.put(transferId, new Lease(token, now.plus(leaseDuration)));
+			return Optional.of(token);
+		}
+
+		@Override
+		public synchronized Optional<ClaimedStuckSaga> claimStuckForRetry(UUID transferId, Duration olderThan,
+				Duration leaseDuration) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant now = clock.instant();
+			Instant cutoff = now.minus(olderThan);
+			if (existing == null || existing.status().isTerminal() || existing.updatedAt().isAfter(cutoff)) {
+				return Optional.empty();
+			}
+			Lease active = leases.get(transferId);
+			if (active != null && active.expiresAt().isAfter(now)) {
+				return Optional.empty();
+			}
+			int nextRetry = existing.retryCount() + 1;
+			rows.put(transferId, new TransferSagaSummary(existing.transferId(), existing.sourceWalletId(),
+					existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
+					existing.originalTransferId(), existing.status(), nextRetry, existing.failureReason(),
+					existing.createdAt(), now));
+			UUID token = UUID.randomUUID();
+			leases.put(transferId, new Lease(token, now.plus(leaseDuration)));
+			return Optional.of(new ClaimedStuckSaga(nextRetry, token));
+		}
+
+		@Override
+		public synchronized boolean updateStatusIfLeaseHeld(UUID transferId, UUID leaseToken, TransferStatus status,
+				String failureReason, Duration leaseDuration) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant now = clock.instant();
+			Lease active = leases.get(transferId);
+			if (existing == null || active == null || !active.token().equals(leaseToken)
+					|| !active.expiresAt().isAfter(now)) {
+				return false;
+			}
+			if (existing.type() == TransferType.REFUND && existing.originalTransferId() != null
+					&& (status == TransferStatus.FAILED || status == TransferStatus.REVERSED)) {
+				activeRefundOriginals.remove(existing.originalTransferId());
+			}
+			int nextRetry = (existing.status() == TransferStatus.INITIATED && status == TransferStatus.DEBITED)
+					? 0
+					: existing.retryCount();
+			rows.put(transferId, new TransferSagaSummary(existing.transferId(), existing.sourceWalletId(),
+					existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
+					existing.originalTransferId(), status, nextRetry, failureReason,
+					existing.createdAt(), now));
+			if (status.isTerminal()) {
+				leases.remove(transferId);
+			} else {
+				leases.put(transferId, new Lease(leaseToken, now.plus(leaseDuration)));
+			}
+			return true;
+		}
+
+		@Override
+		public synchronized void releaseLease(UUID transferId, UUID leaseToken) {
+			Lease active = leases.get(transferId);
+			if (active != null && active.token().equals(leaseToken)) {
+				leases.remove(transferId);
+			}
+		}
+
+		@Override
+		public synchronized boolean isLeaseHeld(UUID transferId, UUID leaseToken) {
+			Lease active = leases.get(transferId);
+			return active != null && active.token().equals(leaseToken) && active.expiresAt().isAfter(clock.instant());
+		}
+
+		@Override
 		public List<StuckSaga> findStuck(Duration olderThan, int limit) {
-			Instant cutoff = clock.instant().minus(olderThan);
+			Instant now = clock.instant();
+			Instant cutoff = now.minus(olderThan);
 			return rows.values().stream()
 					.filter(r -> !r.status().isTerminal() && !r.updatedAt().isAfter(cutoff))
+					.filter(r -> {
+						Lease active = leases.get(r.transferId());
+						return active == null || !active.expiresAt().isAfter(now);
+					})
 					.sorted(Comparator.comparing(TransferSagaSummary::updatedAt))
 					.limit(limit)
 					.map(r -> new StuckSaga(r.transferId(), r.status(), r.retryCount()))

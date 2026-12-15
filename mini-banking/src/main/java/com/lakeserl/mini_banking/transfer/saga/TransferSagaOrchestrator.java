@@ -1,5 +1,6 @@
 package com.lakeserl.mini_banking.transfer.saga;
 
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -63,6 +64,7 @@ public class TransferSagaOrchestrator {
 	public static final int DEFAULT_MAX_CONTENTION_RETRIES = 12;
 	public static final long DEFAULT_CONTENTION_BACKOFF_MIN_MS = 5L;
 	public static final long DEFAULT_CONTENTION_BACKOFF_MAX_MS = 25L;
+	public static final long DEFAULT_LEASE_SECONDS = 60L;
 	private static final int LOCK_STRIPES = 256;
 
 	private static final Logger log = LoggerFactory.getLogger(TransferSagaOrchestrator.class);
@@ -76,6 +78,7 @@ public class TransferSagaOrchestrator {
 	private final int maxContentionRetries;
 	private final long backoffMinMs;
 	private final long backoffMaxMs;
+	private final Duration leaseDuration;
 	private final ReentrantLock[] transferLocks;
 	private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
 
@@ -87,7 +90,7 @@ public class TransferSagaOrchestrator {
 			TransactionTemplate tx) {
 		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
 				DEFAULT_MAX_CONTENTION_RETRIES, DEFAULT_CONTENTION_BACKOFF_MIN_MS, DEFAULT_CONTENTION_BACKOFF_MAX_MS,
-				null);
+				DEFAULT_LEASE_SECONDS, null);
 	}
 
 	public TransferSagaOrchestrator(TransferRepository transferRepository,
@@ -100,7 +103,21 @@ public class TransferSagaOrchestrator {
 			long backoffMinMs,
 			long backoffMaxMs) {
 		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
-				maxContentionRetries, backoffMinMs, backoffMaxMs, null);
+				maxContentionRetries, backoffMinMs, backoffMaxMs, DEFAULT_LEASE_SECONDS, null);
+	}
+
+	public TransferSagaOrchestrator(TransferRepository transferRepository,
+			TransferSagaStateStore sagaStateStore,
+			WalletRepository walletRepository,
+			WalletCommandHandler walletCommandHandler,
+			EventStore eventStore,
+			TransactionTemplate tx,
+			int maxContentionRetries,
+			long backoffMinMs,
+			long backoffMaxMs,
+			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
+		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
+				maxContentionRetries, backoffMinMs, backoffMaxMs, DEFAULT_LEASE_SECONDS, meterRegistryProvider);
 	}
 
 	@Autowired
@@ -113,6 +130,7 @@ public class TransferSagaOrchestrator {
 			@Value("${transfer.orchestrator.max-contention-retries:12}") int maxContentionRetries,
 			@Value("${transfer.orchestrator.contention-backoff-min-ms:5}") long backoffMinMs,
 			@Value("${transfer.orchestrator.contention-backoff-max-ms:25}") long backoffMaxMs,
+			@Value("${transfer.orchestrator.lease-seconds:60}") long leaseSeconds,
 			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
 		this.transferRepository = Objects.requireNonNull(transferRepository, "transferRepository must not be null");
 		this.sagaStateStore = Objects.requireNonNull(sagaStateStore, "sagaStateStore must not be null");
@@ -134,9 +152,14 @@ public class TransferSagaOrchestrator {
 					"transfer.orchestrator.contention-backoff-max-ms must be >= backoffMinMs, got "
 							+ backoffMaxMs + " < " + backoffMinMs);
 		}
+		if (leaseSeconds <= 0) {
+			throw new IllegalArgumentException(
+					"transfer.orchestrator.lease-seconds must be > 0, got " + leaseSeconds);
+		}
 		this.maxContentionRetries = maxContentionRetries;
 		this.backoffMinMs = backoffMinMs;
 		this.backoffMaxMs = backoffMaxMs;
+		this.leaseDuration = Duration.ofSeconds(leaseSeconds);
 		this.meterRegistry = meterRegistryProvider != null
 				? meterRegistryProvider.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
 				: new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
@@ -144,6 +167,10 @@ public class TransferSagaOrchestrator {
 		for (int i = 0; i < LOCK_STRIPES; i++) {
 			this.transferLocks[i] = new ReentrantLock();
 		}
+	}
+
+	public Duration leaseDuration() {
+		return leaseDuration;
 	}
 
 	public Optional<Transfer> findTransfer(UUID transferId) {
@@ -275,7 +302,47 @@ public class TransferSagaOrchestrator {
 						status -> sagaStateStore.updateStatus(transfer.id(), transfer.status(), transfer.failureReason()));
 				return transfer;
 			}
-			return advanceUnlocked(transfer, currentRetryCount, maxRetries);
+			Optional<UUID> leaseOpt = sagaStateStore.tryAcquireLease(transferId, leaseDuration);
+			if (leaseOpt.isEmpty()) {
+				return transferRepository.load(transferId)
+						.orElseThrow(() -> new TransferNotFoundException(transferId));
+			}
+			UUID leaseToken = leaseOpt.get();
+			try {
+				Transfer latest = transferRepository.load(transferId)
+						.orElseThrow(() -> new TransferNotFoundException(transferId));
+				if (latest.status().isTerminal()) {
+					tx.executeWithoutResult(status -> sagaStateStore.updateStatus(latest.id(), latest.status(),
+							latest.failureReason()));
+					return latest;
+				}
+				return advanceUnlocked(latest, currentRetryCount, maxRetries, leaseToken);
+			} finally {
+				safeReleaseLease(transferId, leaseToken);
+			}
+		} finally {
+			lock.unlock();
+		}
+	}
+
+	public Transfer resume(UUID transferId, int currentRetryCount, int maxRetries, UUID leaseToken) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		Objects.requireNonNull(leaseToken, "leaseToken must not be null");
+		ReentrantLock lock = lockFor(transferId);
+		lock.lock();
+		try {
+			try {
+				Transfer transfer = transferRepository.load(transferId)
+						.orElseThrow(() -> new TransferNotFoundException(transferId));
+				if (transfer.status().isTerminal()) {
+					tx.executeWithoutResult(status -> sagaStateStore.updateStatus(transfer.id(), transfer.status(),
+							transfer.failureReason()));
+					return transfer;
+				}
+				return advanceUnlocked(transfer, currentRetryCount, maxRetries, leaseToken);
+			} finally {
+				safeReleaseLease(transferId, leaseToken);
+			}
 		} finally {
 			lock.unlock();
 		}
@@ -286,14 +353,35 @@ public class TransferSagaOrchestrator {
 		ReentrantLock lock = lockFor(transferId);
 		lock.lock();
 		try {
-			Transfer transfer = transferRepository.load(transferId)
-					.orElseThrow(() -> new TransferNotFoundException(transferId));
-			if (transfer.status().isTerminal()) {
-				return transfer;
+			Optional<UUID> leaseOpt = sagaStateStore.tryAcquireLease(transferId, leaseDuration);
+			if (leaseOpt.isEmpty()) {
+				return transferRepository.load(transferId)
+						.orElseThrow(() -> new TransferNotFoundException(transferId));
 			}
-			return advanceUnlocked(transfer, currentRetryCount, maxRetries);
+			UUID leaseToken = leaseOpt.get();
+			try {
+				Transfer transfer = transferRepository.load(transferId)
+						.orElseThrow(() -> new TransferNotFoundException(transferId));
+				if (transfer.status().isTerminal()) {
+					tx.executeWithoutResult(status -> sagaStateStore.updateStatus(transfer.id(), transfer.status(),
+							transfer.failureReason()));
+					return transfer;
+				}
+				return advanceUnlocked(transfer, currentRetryCount, maxRetries, leaseToken);
+			} finally {
+				safeReleaseLease(transferId, leaseToken);
+			}
 		} finally {
 			lock.unlock();
+		}
+	}
+
+	private void safeReleaseLease(UUID transferId, UUID leaseToken) {
+		try {
+			sagaStateStore.releaseLease(transferId, leaseToken);
+		} catch (RuntimeException ex) {
+			log.warn("Failed to release saga lease for transfer {} (will expire automatically): {}",
+					transferId, ex.getMessage());
 		}
 	}
 
@@ -314,29 +402,35 @@ public class TransferSagaOrchestrator {
 		return "TRANSFER_FAILED";
 	}
 
-	private Transfer advanceUnlocked(Transfer transfer, int currentRetryCount, int maxRetries) {
+	private Transfer advanceUnlocked(Transfer transfer, int currentRetryCount, int maxRetries, UUID leaseToken) {
 		if (transfer.status() == TransferStatus.INITIATED) {
 			if (eventStore.findEvent(Wallet.debitEventId(transfer.id(), transfer.sourceWalletId())).isPresent()) {
-				transfer = saveTransition(transfer, TransferStatus.INITIATED, Transfer::markDebitCompleted);
+				transfer = saveTransition(transfer, TransferStatus.INITIATED, Transfer::markDebitCompleted, leaseToken);
 			} else {
+				if (!sagaStateStore.isLeaseHeld(transfer.id(), leaseToken)) {
+					return reloadTransfer(transfer.id());
+				}
 				try {
 					UUID sourceWalletId = transfer.sourceWalletId();
 					UUID txId = transfer.id();
 					Money amount = transfer.amount();
 					runWithContentionRetry(() -> walletCommandHandler.debit(sourceWalletId, txId, amount,
 							TRANSFER_CLEARING_ACCOUNT, AccountType.CLEARING));
-					transfer = saveTransition(transfer, TransferStatus.INITIATED, Transfer::markDebitCompleted);
+					transfer = saveTransition(transfer, TransferStatus.INITIATED, Transfer::markDebitCompleted,
+							leaseToken);
 				} catch (InsufficientFundsException | WalletLockedException | WalletNotFoundException ex) {
-					return saveTransition(transfer, TransferStatus.INITIATED, t -> t.fail(failureCodeFor(ex)));
+					return saveTransition(transfer, TransferStatus.INITIATED, t -> t.fail(failureCodeFor(ex)),
+							leaseToken);
 				} catch (RuntimeException ex) {
 					log.warn("Transient failure during debit for transfer {} (status={}, retry={}/{}): {}",
 							transfer.id(), transfer.status(), currentRetryCount, maxRetries, ex.getMessage(), ex);
 					if (eventStore.findEvent(Wallet.debitEventId(transfer.id(), transfer.sourceWalletId()))
 							.isPresent()) {
-						transfer = saveTransition(transfer, TransferStatus.INITIATED, Transfer::markDebitCompleted);
+						transfer = saveTransition(transfer, TransferStatus.INITIATED, Transfer::markDebitCompleted,
+								leaseToken);
 					} else if (currentRetryCount >= maxRetries) {
 						return saveTransition(transfer, TransferStatus.INITIATED,
-								t -> t.fail("DEBIT_FAILED"));
+								t -> t.fail("DEBIT_FAILED"), leaseToken);
 					} else {
 						return transfer;
 					}
@@ -348,25 +442,29 @@ public class TransferSagaOrchestrator {
 		}
 
 		if (transfer.status() == TransferStatus.DEBITED) {
+			if (!sagaStateStore.isLeaseHeld(transfer.id(), leaseToken)) {
+				return reloadTransfer(transfer.id());
+			}
 			try {
 				UUID destWalletId = transfer.destinationWalletId();
 				UUID txId = transfer.id();
 				Money amount = transfer.amount();
 				runWithContentionRetry(() -> walletCommandHandler.credit(destWalletId, txId, amount,
 						TRANSFER_CLEARING_ACCOUNT, AccountType.CLEARING));
-				return saveTransition(transfer, TransferStatus.DEBITED, Transfer::markCreditAndComplete);
+				return saveTransition(transfer, TransferStatus.DEBITED, Transfer::markCreditAndComplete, leaseToken);
 			} catch (WalletLockedException | WalletNotFoundException ex) {
 				transfer = saveTransition(transfer, TransferStatus.DEBITED,
-						t -> t.startCompensation(failureCodeFor(ex)));
+						t -> t.startCompensation(failureCodeFor(ex)), leaseToken);
 			} catch (RuntimeException ex) {
 				log.warn("Transient failure during credit for transfer {} (status={}, retry={}/{}): {}",
 						transfer.id(), transfer.status(), currentRetryCount, maxRetries, ex.getMessage(), ex);
 				if (eventStore.findEvent(Wallet.creditEventId(transfer.id(), transfer.destinationWalletId()))
 						.isPresent()) {
-					return saveTransition(transfer, TransferStatus.DEBITED, Transfer::markCreditAndComplete);
+					return saveTransition(transfer, TransferStatus.DEBITED, Transfer::markCreditAndComplete,
+							leaseToken);
 				} else if (currentRetryCount >= maxRetries) {
 					transfer = saveTransition(transfer, TransferStatus.DEBITED,
-							t -> t.startCompensation("CREDIT_FAILED"));
+							t -> t.startCompensation("CREDIT_FAILED"), leaseToken);
 				} else {
 					return transfer;
 				}
@@ -374,19 +472,22 @@ public class TransferSagaOrchestrator {
 		}
 
 		if (transfer.status() == TransferStatus.REVERSING) {
+			if (!sagaStateStore.isLeaseHeld(transfer.id(), leaseToken)) {
+				return reloadTransfer(transfer.id());
+			}
 			try {
 				UUID sourceWalletId = transfer.sourceWalletId();
 				UUID txId = transfer.id();
 				Money amount = transfer.amount();
 				runWithContentionRetry(() -> walletCommandHandler.creditCompensation(sourceWalletId, txId, amount,
 						TRANSFER_CLEARING_ACCOUNT, AccountType.CLEARING));
-				return saveTransition(transfer, TransferStatus.REVERSING, Transfer::markCompensated);
+				return saveTransition(transfer, TransferStatus.REVERSING, Transfer::markCompensated, leaseToken);
 			} catch (RuntimeException ex) {
 				log.error("Compensation credit failed for transfer {} (status={}, retry={}/{}): {}",
 						transfer.id(), transfer.status(), currentRetryCount, maxRetries, ex.getMessage(), ex);
 				if (eventStore.findEvent(Wallet.creditEventId(transfer.id(), transfer.sourceWalletId()))
 						.isPresent()) {
-					return saveTransition(transfer, TransferStatus.REVERSING, Transfer::markCompensated);
+					return saveTransition(transfer, TransferStatus.REVERSING, Transfer::markCompensated, leaseToken);
 				}
 				return transfer;
 			}
@@ -395,7 +496,13 @@ public class TransferSagaOrchestrator {
 		return transfer;
 	}
 
-	private Transfer saveTransition(Transfer current, TransferStatus expectedStatus, Consumer<Transfer> mutator) {
+	private Transfer reloadTransfer(UUID transferId) {
+		return transferRepository.load(transferId)
+				.orElseThrow(() -> new TransferNotFoundException(transferId));
+	}
+
+	private Transfer saveTransition(Transfer current, TransferStatus expectedStatus, Consumer<Transfer> mutator,
+			UUID leaseToken) {
 		try {
 			return Objects.requireNonNull(tx.execute(status -> {
 				Transfer latest = transferRepository.load(current.id())
@@ -405,13 +512,16 @@ public class TransferSagaOrchestrator {
 				}
 				mutator.accept(latest);
 				transferRepository.save(latest);
-				sagaStateStore.updateStatus(latest.id(), latest.status(), latest.failureReason());
+				boolean updated = sagaStateStore.updateStatusIfLeaseHeld(latest.id(), leaseToken, latest.status(),
+						latest.failureReason(), leaseDuration);
+				if (!updated) {
+					throw new OptimisticConcurrencyException("Lost saga lease for transfer " + current.id());
+				}
 				recordTerminalOutcome(latest.status());
 				return latest;
 			}));
 		} catch (OptimisticConcurrencyException | DuplicateEventException ex) {
-			return transferRepository.load(current.id())
-					.orElseThrow(() -> new TransferNotFoundException(current.id()));
+			return reloadTransfer(current.id());
 		}
 	}
 

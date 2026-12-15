@@ -18,6 +18,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import org.postgresql.util.PSQLException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -45,6 +46,9 @@ public class TransferSagaStateStore {
 	public record StuckSaga(UUID transferId, TransferStatus status, int retryCount) {
 	}
 
+	public record ClaimedStuckSaga(int retryCount, UUID leaseToken) {
+	}
+
 	public record InFlightClearingSaga(UUID transferId, long amount, TransferStatus status, Instant updatedAt) {
 	}
 
@@ -52,8 +56,6 @@ public class TransferSagaStateStore {
 			Currency currency, TransferType type, UUID originalTransferId, TransferStatus status, int retryCount,
 			String failureReason, Instant createdAt, Instant updatedAt) {
 	}
-
-	private static final Duration DAILY_WINDOW = Duration.ofHours(24);
 
 	private static final String ADVISORY_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))";
 
@@ -65,7 +67,7 @@ public class TransferSagaStateStore {
 			WHERE source_wallet_id = ?
 			  AND transfer_type = 'STANDARD'
 			  AND status IN ('INITIATED', 'DEBITED', 'COMPLETED')
-			  AND created_at >= ?
+			  AND created_at >= now() - interval '24 hours'
 			""";
 
 	private static final String INSERT_INITIATED = """
@@ -73,17 +75,8 @@ public class TransferSagaStateStore {
 			    transfer_id, source_wallet_id, dest_wallet_id, amount, currency,
 			    transfer_type, original_transfer_id, status, retry_count, failure_reason,
 			    created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, now(), now())
 			ON CONFLICT (transfer_id) DO NOTHING
-			""";
-
-	private static final String UPDATE_STATUS = """
-			UPDATE transfer_saga_state
-			SET status = ?,
-			    failure_reason = ?,
-			    retry_count = CASE WHEN status = 'INITIATED' AND ? = 'DEBITED' THEN 0 ELSE retry_count END,
-			    updated_at = ?
-			WHERE transfer_id = ?
 			""";
 
 	private static final String NON_TERMINAL_STATUS_SQL_LIST = Arrays.stream(TransferStatus.values())
@@ -91,19 +84,95 @@ public class TransferSagaStateStore {
 			.map(status -> "'" + status.name() + "'")
 			.collect(Collectors.joining(", "));
 
+	private static final String TERMINAL_STATUS_SQL_LIST = Arrays.stream(TransferStatus.values())
+			.filter(TransferStatus::isTerminal)
+			.map(status -> "'" + status.name() + "'")
+			.collect(Collectors.joining(", "));
+
+	private static final String UPDATE_STATUS = """
+			UPDATE transfer_saga_state
+			SET status = ?,
+			    failure_reason = ?,
+			    retry_count = CASE WHEN status = 'INITIATED' AND ? = 'DEBITED' THEN 0 ELSE retry_count END,
+			    lease_token = CASE WHEN ? IN (""" + TERMINAL_STATUS_SQL_LIST + """
+			) THEN NULL ELSE lease_token END,
+			    lease_expires_at = CASE WHEN ? IN (""" + TERMINAL_STATUS_SQL_LIST + """
+			) THEN NULL ELSE lease_expires_at END,
+			    updated_at = now()
+			WHERE transfer_id = ?
+			""";
+
+	private static final String UPDATE_STATUS_IF_LEASE_HELD = """
+			UPDATE transfer_saga_state
+			SET status = ?,
+			    failure_reason = ?,
+			    retry_count = CASE WHEN status = 'INITIATED' AND ? = 'DEBITED' THEN 0 ELSE retry_count END,
+			    lease_token = CASE WHEN ? IN (""" + TERMINAL_STATUS_SQL_LIST + """
+			) THEN NULL ELSE lease_token END,
+			    lease_expires_at = CASE WHEN ? IN (""" + TERMINAL_STATUS_SQL_LIST + """
+			) THEN NULL ELSE now() + make_interval(secs => ?) END,
+			    updated_at = now()
+			WHERE transfer_id = ?
+			  AND lease_token = ?
+			  AND lease_expires_at > now()
+			""";
+
+	private static final String TRY_ACQUIRE_LEASE = """
+			UPDATE transfer_saga_state
+			SET lease_token = ?,
+			    lease_expires_at = now() + make_interval(secs => ?)
+			WHERE transfer_id = ?
+			  AND status IN (""" + NON_TERMINAL_STATUS_SQL_LIST + """
+			)
+			  AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+			""";
+
+	private static final String CLAIM_STUCK_FOR_RETRY = """
+			UPDATE transfer_saga_state
+			SET retry_count = retry_count + 1,
+			    lease_token = ?,
+			    lease_expires_at = now() + make_interval(secs => ?),
+			    updated_at = now()
+			WHERE transfer_id = ?
+			  AND status IN (""" + NON_TERMINAL_STATUS_SQL_LIST + """
+			)
+			  AND updated_at <= now() - make_interval(secs => ?)
+			  AND (lease_expires_at IS NULL OR lease_expires_at <= now())
+			RETURNING retry_count
+			""";
+
+	private static final String RELEASE_LEASE = """
+			UPDATE transfer_saga_state
+			SET lease_token = NULL,
+			    lease_expires_at = NULL
+			WHERE transfer_id = ?
+			  AND lease_token = ?
+			""";
+
+	private static final String IS_LEASE_HELD = """
+			SELECT EXISTS (
+			    SELECT 1
+			    FROM transfer_saga_state
+			    WHERE transfer_id = ?
+			      AND lease_token = ?
+			      AND lease_expires_at > now()
+			)
+			""";
+
 	private static final String FIND_STUCK = """
 			SELECT transfer_id, status, retry_count
 			FROM transfer_saga_state
 			WHERE status IN (""" + NON_TERMINAL_STATUS_SQL_LIST + """
 			)
-			  AND updated_at <= ?
+			  AND updated_at <= now() - make_interval(secs => ?)
+			  AND (lease_expires_at IS NULL OR lease_expires_at <= now())
 			ORDER BY updated_at ASC LIMIT ?
 			""";
 
 	private static final String INCREMENT_RETRY = """
 			UPDATE transfer_saga_state
 			SET retry_count = retry_count + 1,
-			    updated_at = ?
+			    updated_at = now()
 			WHERE transfer_id = ?
 			  AND status IN (""" + NON_TERMINAL_STATUS_SQL_LIST + """
 			)
@@ -113,11 +182,11 @@ public class TransferSagaStateStore {
 	private static final String INCREMENT_RETRY_STUCK = """
 			UPDATE transfer_saga_state
 			SET retry_count = retry_count + 1,
-			    updated_at = ?
+			    updated_at = now()
 			WHERE transfer_id = ?
 			  AND status IN (""" + NON_TERMINAL_STATUS_SQL_LIST + """
 			)
-			  AND updated_at <= ?
+			  AND updated_at <= now() - make_interval(secs => ?)
 			RETURNING retry_count
 			""";
 
@@ -163,11 +232,15 @@ public class TransferSagaStateStore {
 			rs.getObject("updated_at", OffsetDateTime.class).toInstant());
 
 	private final JdbcTemplate jdbc;
-	private final Clock clock;
+
+	@Autowired
+	public TransferSagaStateStore(JdbcTemplate jdbc) {
+		this.jdbc = Objects.requireNonNull(jdbc, "jdbc must not be null");
+	}
 
 	public TransferSagaStateStore(JdbcTemplate jdbc, Clock clock) {
-		this.jdbc = Objects.requireNonNull(jdbc, "jdbc must not be null");
-		this.clock = Objects.requireNonNull(clock, "clock must not be null");
+		this(jdbc);
+		Objects.requireNonNull(clock, "clock must not be null");
 	}
 
 	/**
@@ -206,11 +279,9 @@ public class TransferSagaStateStore {
 			enforceDailyLimit(sourceWalletId, spent24h, amount.amount(), dailyLimitVnd);
 		}
 
-		OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
 		try {
 			int rows = jdbc.update(INSERT_INITIATED, transferId, sourceWalletId, destinationWalletId, amount.amount(),
-					amount.currency().name(), type.name(), originalTransferId, TransferStatus.INITIATED.name(),
-					now, now);
+					amount.currency().name(), type.name(), originalTransferId, TransferStatus.INITIATED.name());
 			return rows == 1;
 		} catch (DuplicateKeyException e) {
 			throw handleDuplicateKeyException(e, originalTransferId);
@@ -220,8 +291,78 @@ public class TransferSagaStateStore {
 	public void updateStatus(UUID transferId, TransferStatus status, String failureReason) {
 		Objects.requireNonNull(transferId, "transferId must not be null");
 		Objects.requireNonNull(status, "status must not be null");
-		OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
-		jdbc.update(UPDATE_STATUS, status.name(), failureReason, status.name(), now, transferId);
+		jdbc.update(UPDATE_STATUS, status.name(), failureReason, status.name(), status.name(), status.name(),
+				transferId);
+	}
+
+	/**
+	 * Attempts to acquire a fenced execution lease on a non-terminal saga row.
+	 * Succeeds only if no active lease is held according to PostgreSQL {@code now()}.
+	 */
+	public Optional<UUID> tryAcquireLease(UUID transferId, Duration leaseDuration) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		validateLeaseDuration(leaseDuration);
+		UUID leaseToken = UUID.randomUUID();
+		int updated = jdbc.update(TRY_ACQUIRE_LEASE, leaseToken, toSeconds(leaseDuration), transferId);
+		return updated == 1 ? Optional.of(leaseToken) : Optional.empty();
+	}
+
+	/**
+	 * Atomically claims a stuck non-terminal saga for recovery by incrementing {@code retry_count}
+	 * and acquiring a fresh fenced lease token using PostgreSQL {@code now()}.
+	 */
+	public Optional<ClaimedStuckSaga> claimStuckForRetry(UUID transferId, Duration olderThan, Duration leaseDuration) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		Objects.requireNonNull(olderThan, "olderThan must not be null");
+		if (olderThan.isNegative()) {
+			throw new IllegalArgumentException("olderThan must not be negative");
+		}
+		validateLeaseDuration(leaseDuration);
+		UUID leaseToken = UUID.randomUUID();
+		List<Integer> rows = jdbc.query(CLAIM_STUCK_FOR_RETRY, (rs, i) -> rs.getInt("retry_count"),
+				leaseToken, toSeconds(leaseDuration), transferId, toSeconds(olderThan));
+		return rows.isEmpty()
+				? Optional.empty()
+				: Optional.of(new ClaimedStuckSaga(rows.getFirst(), leaseToken));
+	}
+
+	/**
+	 * Updates saga status only if {@code leaseToken} is still the active, unexpired lease holder.
+	 * Renews the lease on non-terminal transitions and clears it on terminal transitions.
+	 */
+	public boolean updateStatusIfLeaseHeld(UUID transferId, UUID leaseToken, TransferStatus status,
+			String failureReason, Duration leaseDuration) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		Objects.requireNonNull(leaseToken, "leaseToken must not be null");
+		Objects.requireNonNull(status, "status must not be null");
+		validateLeaseDuration(leaseDuration);
+		int updated = jdbc.update(UPDATE_STATUS_IF_LEASE_HELD,
+				status.name(), failureReason, status.name(), status.name(), status.name(),
+				toSeconds(leaseDuration), transferId, leaseToken);
+		return updated == 1;
+	}
+
+	public void releaseLease(UUID transferId, UUID leaseToken) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		Objects.requireNonNull(leaseToken, "leaseToken must not be null");
+		jdbc.update(RELEASE_LEASE, transferId, leaseToken);
+	}
+
+	public boolean isLeaseHeld(UUID transferId, UUID leaseToken) {
+		Objects.requireNonNull(transferId, "transferId must not be null");
+		Objects.requireNonNull(leaseToken, "leaseToken must not be null");
+		return Boolean.TRUE.equals(jdbc.queryForObject(IS_LEASE_HELD, Boolean.class, transferId, leaseToken));
+	}
+
+	private static void validateLeaseDuration(Duration leaseDuration) {
+		Objects.requireNonNull(leaseDuration, "leaseDuration must not be null");
+		if (leaseDuration.isNegative() || leaseDuration.isZero()) {
+			throw new IllegalArgumentException("leaseDuration must be positive");
+		}
+	}
+
+	private static double toSeconds(Duration duration) {
+		return duration.getSeconds() + duration.getNano() / 1_000_000_000.0d;
 	}
 
 	public List<StuckSaga> findStuck(Duration olderThan, int limit) {
@@ -232,14 +373,12 @@ public class TransferSagaStateStore {
 		if (limit <= 0) {
 			throw new IllegalArgumentException("limit must be positive");
 		}
-		OffsetDateTime cutoff = OffsetDateTime.ofInstant(clock.instant().minus(olderThan), ZoneOffset.UTC);
-		return jdbc.query(FIND_STUCK, STUCK_SAGA_ROW_MAPPER, cutoff, limit);
+		return jdbc.query(FIND_STUCK, STUCK_SAGA_ROW_MAPPER, toSeconds(olderThan), limit);
 	}
 
 	public OptionalInt incrementRetry(UUID transferId) {
 		Objects.requireNonNull(transferId, "transferId must not be null");
-		OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
-		List<Integer> rows = jdbc.query(INCREMENT_RETRY, (rs, i) -> rs.getInt("retry_count"), now, transferId);
+		List<Integer> rows = jdbc.query(INCREMENT_RETRY, (rs, i) -> rs.getInt("retry_count"), transferId);
 		return rows.isEmpty() ? OptionalInt.empty() : OptionalInt.of(rows.getFirst());
 	}
 
@@ -249,18 +388,14 @@ public class TransferSagaStateStore {
 		if (olderThan.isNegative()) {
 			throw new IllegalArgumentException("olderThan must not be negative");
 		}
-		Instant nowInstant = clock.instant();
-		OffsetDateTime now = OffsetDateTime.ofInstant(nowInstant, ZoneOffset.UTC);
-		OffsetDateTime cutoff = OffsetDateTime.ofInstant(nowInstant.minus(olderThan), ZoneOffset.UTC);
 		List<Integer> rows = jdbc.query(INCREMENT_RETRY_STUCK, (rs, i) -> rs.getInt("retry_count"),
-				now, transferId, cutoff);
+				transferId, toSeconds(olderThan));
 		return rows.isEmpty() ? OptionalInt.empty() : OptionalInt.of(rows.getFirst());
 	}
 
 	public long sumOutgoingLast24Hours(UUID sourceWalletId) {
 		Objects.requireNonNull(sourceWalletId, "sourceWalletId must not be null");
-		OffsetDateTime windowStart = OffsetDateTime.ofInstant(clock.instant().minus(DAILY_WINDOW), ZoneOffset.UTC);
-		Long total = jdbc.queryForObject(SUM_OUTGOING_24H, Long.class, sourceWalletId, windowStart);
+		Long total = jdbc.queryForObject(SUM_OUTGOING_24H, Long.class, sourceWalletId);
 		return total != null ? total : 0L;
 	}
 

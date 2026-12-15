@@ -3,7 +3,7 @@ package com.lakeserl.mini_banking.transfer.saga;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
-import java.util.OptionalInt;
+import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,12 +14,13 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import com.lakeserl.mini_banking.transfer.infrastructure.TransferSagaStateStore;
+import com.lakeserl.mini_banking.transfer.infrastructure.TransferSagaStateStore.ClaimedStuckSaga;
 import com.lakeserl.mini_banking.transfer.infrastructure.TransferSagaStateStore.StuckSaga;
 
 /**
  * Periodically scans {@code transfer_saga_state} for non-terminal transfer sagas that have been idle
  * longer than {@code transfer.recovery.stuck-threshold-seconds} and resumes them via
- * {@link TransferSagaOrchestrator#resume(java.util.UUID, int, int)}.
+ * {@link TransferSagaOrchestrator#resume(java.util.UUID, int, int, java.util.UUID)}.
  */
 @Component
 @ConditionalOnProperty(name = "transfer.recovery.enabled", havingValue = "true", matchIfMissing = true)
@@ -84,11 +85,13 @@ public class SagaRecoveryScheduler {
 		int processed = 0;
 		for (StuckSaga stuck : stuckList) {
 			try {
-				OptionalInt attemptOpt = sagaStateStore.incrementRetryIfStuck(stuck.transferId(), stuckThreshold);
-				if (attemptOpt.isEmpty()) {
+				Optional<ClaimedStuckSaga> claimedOpt = sagaStateStore.claimStuckForRetry(
+						stuck.transferId(), stuckThreshold, orchestrator.leaseDuration());
+				if (claimedOpt.isEmpty()) {
 					continue;
 				}
-				orchestrator.resume(stuck.transferId(), attemptOpt.getAsInt(), maxRetries);
+				ClaimedStuckSaga claimed = claimedOpt.get();
+				orchestrator.resume(stuck.transferId(), claimed.retryCount(), maxRetries, claimed.leaseToken());
 				processed++;
 			} catch (Exception ex) {
 				log.warn("Failed to recover stuck transfer saga {} (status={}, retryCount={}); continuing batch",

@@ -67,18 +67,15 @@ class TransferSagaStateStoreUnitTest {
 		UUID transferId = UUID.randomUUID();
 		UUID source = UUID.randomUUID();
 		UUID dest = UUID.randomUUID();
-		OffsetDateTime expectedNow = OffsetDateTime.ofInstant(FIXED_NOW, ZoneOffset.UTC);
-		OffsetDateTime expectedWindowStart = OffsetDateTime.ofInstant(FIXED_NOW.minus(Duration.ofHours(24)),
-				ZoneOffset.UTC);
 
 		when(jdbc.queryForObject(
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
 				eq(Boolean.class),
 				eq(transferId))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), eq(expectedWindowStart)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
 				.thenReturn(150_000_000L);
 		ArgumentCaptor<String> insertSqlCaptor = ArgumentCaptor.forClass(String.class);
-		when(jdbc.update(insertSqlCaptor.capture(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+		when(jdbc.update(insertSqlCaptor.capture(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenReturn(1);
 
 		boolean inserted = store.insertInitiated(transferId, source, dest, Money.vnd(50_000_000L),
@@ -86,6 +83,7 @@ class TransferSagaStateStoreUnitTest {
 
 		assertThat(inserted).isTrue();
 		assertThat(insertSqlCaptor.getValue()).contains("ON CONFLICT (transfer_id) DO NOTHING");
+		assertThat(insertSqlCaptor.getValue()).contains("now(), now()");
 		InOrder order = inOrder(jdbc);
 		order.verify(jdbc).query(
 				eq("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))"),
@@ -98,8 +96,7 @@ class TransferSagaStateStoreUnitTest {
 		order.verify(jdbc).queryForObject(
 				contains("COALESCE(SUM(amount), 0)"),
 				eq(Long.class),
-				eq(source),
-				eq(expectedWindowStart));
+				eq(source));
 		order.verify(jdbc).update(
 				contains("ON CONFLICT (transfer_id) DO NOTHING"),
 				eq(transferId),
@@ -109,9 +106,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("VND"),
 				eq("STANDARD"),
 				eq(null),
-				eq("INITIATED"),
-				eq(expectedNow),
-				eq(expectedNow));
+				eq("INITIATED"));
 	}
 
 	@SuppressWarnings("unchecked")
@@ -123,7 +118,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
 				eq(Boolean.class),
 				eq(transferId))).thenReturn(true);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), any(OffsetDateTime.class)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
 				.thenReturn(50_000_000L);
 
 		boolean inserted = store.insertInitiated(transferId, source, UUID.randomUUID(),
@@ -134,7 +129,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))"),
 				any(RowMapper.class),
 				eq(source.toString()));
-		verify(jdbc, never()).queryForObject(anyString(), eq(Long.class), any(), any());
+		verify(jdbc, never()).queryForObject(anyString(), eq(Long.class), any());
 		verify(jdbc, never()).update(anyString(), any(Object[].class));
 	}
 
@@ -143,7 +138,7 @@ class TransferSagaStateStoreUnitTest {
 	void insertInitiatedStandardRejectsWhenDailyLimitExceededWithoutInserting() {
 		UUID source = UUID.randomUUID();
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), any(OffsetDateTime.class)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
 				.thenReturn(150_000_001L);
 
 		assertThatThrownBy(() -> store.insertInitiated(UUID.randomUUID(), source, UUID.randomUUID(),
@@ -159,7 +154,7 @@ class TransferSagaStateStoreUnitTest {
 	void insertInitiatedStandardProtectsAgainstLongOverflowWithMathAddExact() {
 		UUID source = UUID.randomUUID();
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), any(OffsetDateTime.class)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
 				.thenReturn(Long.MAX_VALUE - 5L);
 
 		assertThatThrownBy(() -> store.insertInitiated(UUID.randomUUID(), source, UUID.randomUUID(),
@@ -176,13 +171,12 @@ class TransferSagaStateStoreUnitTest {
 		UUID source = UUID.randomUUID();
 		UUID dest = UUID.randomUUID();
 		UUID originalTransferId = UUID.randomUUID();
-		OffsetDateTime expectedNow = OffsetDateTime.ofInstant(FIXED_NOW, ZoneOffset.UTC);
 
 		when(jdbc.queryForObject(
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
 				eq(Boolean.class),
 				eq(transferId))).thenReturn(false);
-		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenReturn(1);
 
 		boolean inserted = store.insertInitiated(transferId, source, dest, Money.vnd(50_000_000L),
@@ -190,7 +184,7 @@ class TransferSagaStateStoreUnitTest {
 
 		assertThat(inserted).isTrue();
 		verify(jdbc, never()).query(anyString(), any(RowMapper.class), any());
-		verify(jdbc, never()).queryForObject(anyString(), eq(Long.class), any(), any());
+		verify(jdbc, never()).queryForObject(anyString(), eq(Long.class), any());
 		InOrder order = inOrder(jdbc);
 		order.verify(jdbc).queryForObject(
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
@@ -205,9 +199,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("VND"),
 				eq("REFUND"),
 				eq(originalTransferId),
-				eq("INITIATED"),
-				eq(expectedNow),
-				eq(expectedNow));
+				eq("INITIATED"));
 	}
 
 	@SuppressWarnings("unchecked")
@@ -237,7 +229,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
 				eq(Boolean.class),
 				eq(transferId))).thenReturn(false);
-		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenThrow(dup);
 
 		assertThatThrownBy(() -> store.insertInitiated(transferId, UUID.randomUUID(), UUID.randomUUID(),
@@ -249,8 +241,8 @@ class TransferSagaStateStoreUnitTest {
 	@Test
 	void insertInitiatedReturnsFalseWhenOnConflictDoNothingUpdatesZeroRows() {
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), any(), any())).thenReturn(0L);
-		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), any())).thenReturn(0L);
+		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenReturn(0);
 
 		boolean inserted = store.insertInitiated(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
@@ -263,8 +255,8 @@ class TransferSagaStateStoreUnitTest {
 	void insertInitiatedRethrowsUnrecognizedDuplicateKeyException() {
 		DuplicateKeyException dup = duplicateKeyForConstraint("some_other_constraint");
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), any(), any())).thenReturn(0L);
-		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), any())).thenReturn(0L);
+		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenThrow(dup);
 
 		assertThatThrownBy(() -> store.insertInitiated(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
@@ -287,18 +279,18 @@ class TransferSagaStateStoreUnitTest {
 	}
 
 	@Test
-	void updateStatusUpdatesStatusFailureReasonAndClockTimestamp() {
+	void updateStatusUpdatesStatusFailureReasonClearsLeaseOnTerminalAndUsesDbNow() {
 		UUID transferId = UUID.randomUUID();
-		OffsetDateTime expectedNow = OffsetDateTime.ofInstant(FIXED_NOW, ZoneOffset.UTC);
 
 		store.updateStatus(transferId, TransferStatus.FAILED, "Wallet locked");
 
 		verify(jdbc).update(
-				contains("retry_count = CASE WHEN status = 'INITIATED' AND ? = 'DEBITED' THEN 0 ELSE retry_count END"),
+				contains("updated_at = now()"),
 				eq("FAILED"),
 				eq("Wallet locked"),
 				eq("FAILED"),
-				eq(expectedNow),
+				eq("FAILED"),
+				eq("FAILED"),
 				eq(transferId));
 	}
 
@@ -306,10 +298,9 @@ class TransferSagaStateStoreUnitTest {
 	@Test
 	void incrementRetryUpdatesUpdatedAtGuardsNonTerminalStatusesAndReturnsEmptyWhenMissingOrTerminal() throws Exception {
 		UUID transferId = UUID.randomUUID();
-		OffsetDateTime expectedNow = OffsetDateTime.ofInstant(FIXED_NOW, ZoneOffset.UTC);
 		ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
 		ArgumentCaptor<RowMapper<Integer>> mapperCaptor = ArgumentCaptor.forClass(RowMapper.class);
-		when(jdbc.query(sqlCaptor.capture(), mapperCaptor.capture(), eq(expectedNow), eq(transferId)))
+		when(jdbc.query(sqlCaptor.capture(), mapperCaptor.capture(), eq(transferId)))
 				.thenReturn(List.of(3));
 
 		OptionalInt retryCount = store.incrementRetry(transferId);
@@ -317,7 +308,7 @@ class TransferSagaStateStoreUnitTest {
 		assertThat(retryCount).isEqualTo(OptionalInt.of(3));
 		String sql = sqlCaptor.getValue();
 		assertThat(sql).contains("retry_count = retry_count + 1");
-		assertThat(sql).contains("updated_at = ?");
+		assertThat(sql).contains("updated_at = now()");
 		assertThat(sql).contains("RETURNING retry_count");
 		for (TransferStatus status : TransferStatus.values()) {
 			if (!status.isTerminal()) {
@@ -332,21 +323,19 @@ class TransferSagaStateStoreUnitTest {
 		assertThat(mapperCaptor.getValue().mapRow(rs, 0)).isEqualTo(3);
 
 		UUID missingOrTerminalId = UUID.randomUUID();
-		when(jdbc.query(anyString(), any(RowMapper.class), eq(expectedNow), eq(missingOrTerminalId)))
+		when(jdbc.query(anyString(), any(RowMapper.class), eq(missingOrTerminalId)))
 				.thenReturn(List.of());
 		assertThat(store.incrementRetry(missingOrTerminalId)).isEmpty();
 	}
 
 	@SuppressWarnings("unchecked")
 	@Test
-	void findStuckPassesCutoffTimestampAndLimitAndMapsStuckSaga() throws Exception {
+	void findStuckPassesDbCutoffIntervalAndLimitAndMapsStuckSaga() throws Exception {
 		ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
 		ArgumentCaptor<RowMapper<StuckSaga>> mapperCaptor = ArgumentCaptor.forClass(RowMapper.class);
-		OffsetDateTime expectedCutoff = OffsetDateTime.ofInstant(FIXED_NOW.minus(Duration.ofSeconds(30)),
-				ZoneOffset.UTC);
 
 		UUID expectedId = UUID.randomUUID();
-		when(jdbc.query(sqlCaptor.capture(), mapperCaptor.capture(), eq(expectedCutoff), eq(25)))
+		when(jdbc.query(sqlCaptor.capture(), mapperCaptor.capture(), eq(30.0d), eq(25)))
 				.thenReturn(List.of(new StuckSaga(expectedId, TransferStatus.DEBITED, 2)));
 
 		List<StuckSaga> result = store.findStuck(Duration.ofSeconds(30), 25);
@@ -354,7 +343,8 @@ class TransferSagaStateStoreUnitTest {
 		assertThat(result).containsExactly(new StuckSaga(expectedId, TransferStatus.DEBITED, 2));
 		String sql = sqlCaptor.getValue();
 		assertThat(sql).contains("status IN ('INITIATED', 'DEBITED', 'REVERSING')");
-		assertThat(sql).contains("updated_at <= ?");
+		assertThat(sql).contains("updated_at <= now() - make_interval(secs => ?)");
+		assertThat(sql).contains("lease_expires_at IS NULL OR lease_expires_at <= now()");
 		assertThat(sql).contains("ORDER BY updated_at ASC LIMIT ?");
 
 		ResultSet rs = mock(ResultSet.class);
@@ -364,6 +354,66 @@ class TransferSagaStateStoreUnitTest {
 
 		StuckSaga mapped = mapperCaptor.getValue().mapRow(rs, 0);
 		assertThat(mapped).isEqualTo(new StuckSaga(expectedId, TransferStatus.DEBITED, 2));
+	}
+
+	@SuppressWarnings("unchecked")
+	@Test
+	void leaseMethodsValidateArgumentsAndIssueExpectedFencedDbClockSql() {
+		UUID transferId = UUID.randomUUID();
+		UUID token = UUID.randomUUID();
+		Duration lease = Duration.ofSeconds(60);
+		Duration olderThan = Duration.ofSeconds(30);
+
+		assertThatThrownBy(() -> store.tryAcquireLease(transferId, Duration.ZERO))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> store.tryAcquireLease(transferId, Duration.ofSeconds(-5)))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> store.claimStuckForRetry(transferId, Duration.ofSeconds(-1), lease))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> store.claimStuckForRetry(transferId, Duration.ofSeconds(30), Duration.ZERO))
+				.isInstanceOf(IllegalArgumentException.class);
+		assertThatThrownBy(() -> store.updateStatusIfLeaseHeld(transferId, token, TransferStatus.DEBITED, null,
+				Duration.ZERO))
+				.isInstanceOf(IllegalArgumentException.class);
+
+		when(jdbc.update(contains("lease_expires_at = now() + make_interval(secs => ?)"),
+				any(UUID.class), eq(60.0d), eq(transferId))).thenReturn(1);
+		assertThat(store.tryAcquireLease(transferId, lease)).isPresent();
+
+		ArgumentCaptor<String> claimSqlCaptor = ArgumentCaptor.forClass(String.class);
+		when(jdbc.query(claimSqlCaptor.capture(), any(RowMapper.class),
+				any(UUID.class), eq(60.0d), eq(transferId), eq(30.0d)))
+				.thenReturn(List.of(2));
+		Optional<TransferSagaStateStore.ClaimedStuckSaga> claimed = store.claimStuckForRetry(transferId, olderThan, lease);
+		assertThat(claimed).isPresent();
+		assertThat(claimed.get().retryCount()).isEqualTo(2);
+		assertThat(claimed.get().leaseToken()).isNotNull();
+		assertThat(claimSqlCaptor.getValue())
+				.contains("updated_at = now()")
+				.contains("updated_at <= now() - make_interval(secs => ?)")
+				.contains("lease_expires_at IS NULL OR lease_expires_at <= now()");
+
+		when(jdbc.update(contains("WHERE transfer_id = ?\n  AND lease_token = ?\n  AND lease_expires_at > now()"),
+				eq("DEBITED"), eq(null), eq("DEBITED"), eq("DEBITED"), eq("DEBITED"), eq(60.0d),
+				eq(transferId), eq(token))).thenReturn(1);
+		assertThat(store.updateStatusIfLeaseHeld(transferId, token, TransferStatus.DEBITED, null, lease)).isTrue();
+
+		when(jdbc.queryForObject(contains("lease_expires_at > now()"), eq(Boolean.class), eq(transferId), eq(token)))
+				.thenReturn(true);
+		assertThat(store.isLeaseHeld(transferId, token)).isTrue();
+
+		store.releaseLease(transferId, token);
+		verify(jdbc).update(contains("SET lease_token = NULL"), eq(transferId), eq(token));
+	}
+
+	@Test
+	void v13MigrationResourceExistsWithLeaseColumnsAndIndex() throws Exception {
+		ClassPathResource resource = new ClassPathResource("db/migration/V13__transfer_saga_lease.sql");
+		assertThat(resource.exists()).isTrue();
+		String sql = resource.getContentAsString(StandardCharsets.UTF_8);
+		assertThat(sql).contains("lease_token UUID");
+		assertThat(sql).contains("lease_expires_at TIMESTAMPTZ");
+		assertThat(sql).contains("idx_transfer_saga_stuck_lease");
 	}
 
 	@SuppressWarnings("unchecked")
@@ -405,10 +455,8 @@ class TransferSagaStateStoreUnitTest {
 	@Test
 	void sumOutgoingLast24HoursHandlesNullAsZeroAndFiltersStandardStatuses() {
 		UUID source = UUID.randomUUID();
-		OffsetDateTime expectedWindowStart = OffsetDateTime.ofInstant(FIXED_NOW.minus(Duration.ofHours(24)),
-				ZoneOffset.UTC);
 		ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
-		when(jdbc.queryForObject(sqlCaptor.capture(), eq(Long.class), eq(source), eq(expectedWindowStart)))
+		when(jdbc.queryForObject(sqlCaptor.capture(), eq(Long.class), eq(source)))
 				.thenReturn(null);
 
 		long total = store.sumOutgoingLast24Hours(source);
@@ -418,7 +466,7 @@ class TransferSagaStateStoreUnitTest {
 		assertThat(sql).contains("COALESCE(SUM(amount), 0)");
 		assertThat(sql).contains("transfer_type = 'STANDARD'");
 		assertThat(sql).contains("status IN ('INITIATED', 'DEBITED', 'COMPLETED')");
-		assertThat(sql).contains("created_at >= ?");
+		assertThat(sql).contains("created_at >= now() - interval '24 hours'");
 	}
 
 	@Test

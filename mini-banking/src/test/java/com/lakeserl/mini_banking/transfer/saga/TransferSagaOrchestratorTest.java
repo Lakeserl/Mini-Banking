@@ -3,11 +3,13 @@ package com.lakeserl.mini_banking.transfer.saga;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.lakeserl.mini_banking.PostgresDataTest;
@@ -57,6 +59,9 @@ class TransferSagaOrchestratorTest {
 
 	@Autowired
 	TransactionTemplate tx;
+
+	@Autowired
+	JdbcTemplate jdbc;
 
 	private UUID openFundedWallet(long initialVnd) {
 		UUID walletId = walletHandler.openWallet(UUID.randomUUID(), Currency.VND);
@@ -374,5 +379,97 @@ class TransferSagaOrchestratorTest {
 				.isInstanceOf(ConflictingTransactionException.class);
 		assertThatThrownBy(() -> orchestrator.transfer(refundId, destId, sourceId, Money.vnd(300_000L)))
 				.isInstanceOf(ConflictingTransactionException.class);
+	}
+
+	@Test
+	void losingLeaseDuringTransitionRollsBackTransferEventAndPreservesConsistentState() {
+		UUID sourceId = openFundedWallet(500_000L);
+		UUID destId = openFundedWallet(0L);
+		UUID transferId = UUID.randomUUID();
+		seedDebitedTransfer(transferId, sourceId, destId, Money.vnd(200_000L));
+
+		UUID initialToken = sagaStateStore.tryAcquireLease(transferId, Duration.ofSeconds(60)).orElseThrow();
+		UUID thiefToken = UUID.randomUUID();
+
+		// Simulate another replica stealing/reclaiming the lease right before saveTransition() executes
+		WalletCommandHandler leaseStealingWalletCmd = new WalletCommandHandler(walletRepository, eventStore) {
+			@Override
+			public ApplyResult credit(UUID walletId, UUID transactionId, Money amount, String counterpartAccountId,
+					AccountType counterpartType) {
+				ApplyResult result = super.credit(walletId, transactionId, amount, counterpartAccountId, counterpartType);
+				jdbc.update("UPDATE transfer_saga_state SET lease_token = ?, lease_expires_at = now() + interval '60 seconds' WHERE transfer_id = ?",
+						thiefToken, transferId);
+				return result;
+			}
+		};
+		TransferSagaOrchestrator fencedOrch = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, leaseStealingWalletCmd, eventStore, tx);
+
+		Transfer result = fencedOrch.resume(transferId, 0, 3, initialToken);
+
+		// saveTransition detected lease loss and rolled back TransferCompleted in both events and outbox
+		assertThat(result.status()).isEqualTo(TransferStatus.DEBITED);
+		assertThat(transferRepository.load(transferId)).get().extracting(Transfer::status)
+				.isEqualTo(TransferStatus.DEBITED);
+		Integer completedEventCount = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM events WHERE aggregate_id = ? AND event_type = 'TransferCompleted'",
+				Integer.class, transferId);
+		Integer completedOutboxCount = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM outbox WHERE aggregate_id = ? AND event_type = 'TransferCompleted'",
+				Integer.class, transferId);
+		assertThat(completedEventCount).isZero();
+		assertThat(completedOutboxCount).isZero();
+
+		assertThat(sagaStateStore.findById(transferId)).get()
+				.extracting(TransferSagaStateStore.TransferSagaSummary::status)
+				.isEqualTo(TransferStatus.DEBITED);
+		assertThat(sagaStateStore.isLeaseHeld(transferId, thiefToken)).isTrue();
+	}
+
+	@Test
+	void resumeWithClaimedLeaseTokenHandlesStuckAndAlreadyTerminalSagas() {
+		UUID sourceId = openFundedWallet(500_000L);
+		UUID destId = openFundedWallet(0L);
+
+		// 1. Stuck INITIATED saga claimed via claimStuckForRetry -> completes and releases lease
+		UUID stuckId = UUID.randomUUID();
+		tx.executeWithoutResult(status -> {
+			sagaStateStore.insertInitiated(stuckId, sourceId, destId, Money.vnd(150_000L),
+					TransferType.STANDARD, null, TransferSagaOrchestrator.MAX_DAILY_OUTGOING_VND);
+			transferRepository.save(Transfer.initiate(stuckId, sourceId, destId, Money.vnd(150_000L),
+					TransferType.STANDARD, null));
+		});
+		jdbc.update("UPDATE transfer_saga_state SET updated_at = now() - interval '60 seconds' WHERE transfer_id = ?",
+				stuckId);
+		TransferSagaStateStore.ClaimedStuckSaga claimed = sagaStateStore
+				.claimStuckForRetry(stuckId, Duration.ofSeconds(30), Duration.ofSeconds(60)).orElseThrow();
+
+		Transfer recovered = orchestrator.resume(stuckId, claimed.retryCount(), 3, claimed.leaseToken());
+		assertThat(recovered.status()).isEqualTo(TransferStatus.COMPLETED);
+		assertThat(sagaStateStore.isLeaseHeld(stuckId, claimed.leaseToken())).isFalse();
+		assertThat(sagaStateStore.findById(stuckId)).get().satisfies(s -> {
+			assertThat(s.status()).isEqualTo(TransferStatus.COMPLETED);
+			assertThat(s.retryCount()).isZero();
+		});
+
+		// 2. Event store already reached COMPLETED while saga state drifted as stuck DEBITED -> 4-arg resume syncs terminal status & clears lease
+		UUID driftedId = UUID.randomUUID();
+		seedDebitedTransfer(driftedId, sourceId, destId, Money.vnd(100_000L));
+		walletHandler.credit(destId, driftedId, Money.vnd(100_000L),
+				TransferSagaOrchestrator.TRANSFER_CLEARING_ACCOUNT, AccountType.CLEARING);
+		Transfer done = transferRepository.load(driftedId).orElseThrow();
+		done.markCreditAndComplete();
+		transferRepository.save(done);
+		jdbc.update("UPDATE transfer_saga_state SET updated_at = now() - interval '60 seconds' WHERE transfer_id = ?",
+				driftedId);
+
+		TransferSagaStateStore.ClaimedStuckSaga driftedClaim = sagaStateStore
+				.claimStuckForRetry(driftedId, Duration.ofSeconds(30), Duration.ofSeconds(60)).orElseThrow();
+		Transfer synced = orchestrator.resume(driftedId, driftedClaim.retryCount(), 3, driftedClaim.leaseToken());
+		assertThat(synced.status()).isEqualTo(TransferStatus.COMPLETED);
+		assertThat(sagaStateStore.isLeaseHeld(driftedId, driftedClaim.leaseToken())).isFalse();
+		assertThat(sagaStateStore.findById(driftedId)).get()
+				.extracting(TransferSagaStateStore.TransferSagaSummary::status)
+				.isEqualTo(TransferStatus.COMPLETED);
 	}
 }

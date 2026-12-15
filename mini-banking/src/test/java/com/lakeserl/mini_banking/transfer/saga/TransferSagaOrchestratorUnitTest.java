@@ -706,7 +706,11 @@ class TransferSagaOrchestratorUnitTest {
 	}
 
 	private static final class InMemorySagaStateStore extends TransferSagaStateStore {
+		private record Lease(UUID token, Instant expiresAt) {
+		}
+
 		private final Map<UUID, TransferSagaSummary> rows = new HashMap<>();
+		private final Map<UUID, Lease> leases = new HashMap<>();
 		private final Clock clock;
 
 		InMemorySagaStateStore(Clock clock) {
@@ -756,7 +760,88 @@ class TransferSagaOrchestratorUnitTest {
 						existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
 						existing.originalTransferId(), status, nextRetryCount, failureReason,
 						existing.createdAt(), clock.instant()));
+				if (status.isTerminal()) {
+					leases.remove(transferId);
+				}
 			}
+		}
+
+		@Override
+		public synchronized Optional<UUID> tryAcquireLease(UUID transferId, Duration leaseDuration) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant now = clock.instant();
+			if (existing == null || existing.status().isTerminal()) {
+				return Optional.empty();
+			}
+			Lease active = leases.get(transferId);
+			if (active != null && active.expiresAt().isAfter(now)) {
+				return Optional.empty();
+			}
+			UUID token = UUID.randomUUID();
+			leases.put(transferId, new Lease(token, now.plus(leaseDuration)));
+			return Optional.of(token);
+		}
+
+		@Override
+		public synchronized Optional<ClaimedStuckSaga> claimStuckForRetry(UUID transferId, Duration olderThan,
+				Duration leaseDuration) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant now = clock.instant();
+			Instant cutoff = now.minus(olderThan);
+			if (existing == null || existing.status().isTerminal() || existing.updatedAt().isAfter(cutoff)) {
+				return Optional.empty();
+			}
+			Lease active = leases.get(transferId);
+			if (active != null && active.expiresAt().isAfter(now)) {
+				return Optional.empty();
+			}
+			int nextRetry = existing.retryCount() + 1;
+			rows.put(transferId, new TransferSagaSummary(existing.transferId(), existing.sourceWalletId(),
+					existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
+					existing.originalTransferId(), existing.status(), nextRetry, existing.failureReason(),
+					existing.createdAt(), now));
+			UUID token = UUID.randomUUID();
+			leases.put(transferId, new Lease(token, now.plus(leaseDuration)));
+			return Optional.of(new ClaimedStuckSaga(nextRetry, token));
+		}
+
+		@Override
+		public synchronized boolean updateStatusIfLeaseHeld(UUID transferId, UUID leaseToken, TransferStatus status,
+				String failureReason, Duration leaseDuration) {
+			TransferSagaSummary existing = rows.get(transferId);
+			Instant now = clock.instant();
+			Lease active = leases.get(transferId);
+			if (existing == null || active == null || !active.token().equals(leaseToken)
+					|| !active.expiresAt().isAfter(now)) {
+				return false;
+			}
+			int nextRetryCount = (existing.status() == TransferStatus.INITIATED && status == TransferStatus.DEBITED)
+					? 0
+					: existing.retryCount();
+			rows.put(transferId, new TransferSagaSummary(existing.transferId(), existing.sourceWalletId(),
+					existing.destinationWalletId(), existing.amount(), existing.currency(), existing.type(),
+					existing.originalTransferId(), status, nextRetryCount, failureReason,
+					existing.createdAt(), now));
+			if (status.isTerminal()) {
+				leases.remove(transferId);
+			} else {
+				leases.put(transferId, new Lease(leaseToken, now.plus(leaseDuration)));
+			}
+			return true;
+		}
+
+		@Override
+		public synchronized void releaseLease(UUID transferId, UUID leaseToken) {
+			Lease active = leases.get(transferId);
+			if (active != null && active.token().equals(leaseToken)) {
+				leases.remove(transferId);
+			}
+		}
+
+		@Override
+		public synchronized boolean isLeaseHeld(UUID transferId, UUID leaseToken) {
+			Lease active = leases.get(transferId);
+			return active != null && active.token().equals(leaseToken) && active.expiresAt().isAfter(clock.instant());
 		}
 
 		@Override
@@ -835,5 +920,173 @@ class TransferSagaOrchestratorUnitTest {
 		assertThat(sagaStateStore.findById(transferId)).get()
 				.extracting(TransferSagaStateStore.TransferSagaSummary::retryCount)
 				.isEqualTo(0);
+	}
+
+	@Test
+	void multiInstanceRaceBetweenAdvanceAndResumeNeverCausesDoubleCredit() throws Exception {
+		UUID sourceId = openFundedWallet(100_000L);
+		UUID destId = openFundedWallet(0L);
+		UUID transferId = UUID.randomUUID();
+
+		Transfer initial = Transfer.initiate(transferId, sourceId, destId, Money.vnd(100_000L), TransferType.STANDARD, null);
+		transferRepository.save(initial);
+		sagaStateStore.insertInitiated(transferId, sourceId, destId, Money.vnd(100_000L), TransferType.STANDARD, null,
+				200_000_000L);
+		walletHandler.debit(sourceId, transferId, Money.vnd(100_000L),
+				TransferSagaOrchestrator.TRANSFER_CLEARING_ACCOUNT, AccountType.CLEARING);
+		initial.markDebitCompleted();
+		transferRepository.save(initial);
+		sagaStateStore.updateStatus(transferId, TransferStatus.DEBITED, null);
+
+		java.util.concurrent.CountDownLatch aPausedBeforeDstCredit = new java.util.concurrent.CountDownLatch(1);
+		java.util.concurrent.CountDownLatch bFinished = new java.util.concurrent.CountDownLatch(1);
+
+		WalletCommandHandler pausingCreditForA = new WalletCommandHandler(walletRepository, eventStore) {
+			@Override
+			public ApplyResult credit(UUID walletId, UUID transactionId, Money amount, String counterpartAccountId,
+					AccountType counterpartType) {
+				aPausedBeforeDstCredit.countDown();
+				try {
+					bFinished.await(2, java.util.concurrent.TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				return super.credit(walletId, transactionId, amount, counterpartAccountId, counterpartType);
+			}
+		};
+		WalletCommandHandler failingCreditForB = new WalletCommandHandler(walletRepository, eventStore) {
+			@Override
+			public ApplyResult credit(UUID walletId, UUID transactionId, Money amount, String counterpartAccountId,
+					AccountType counterpartType) {
+				throw new OptimisticConcurrencyException("simulated transient contention on destination");
+			}
+		};
+
+		TransferSagaOrchestrator replicaA = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, pausingCreditForA, eventStore, txTemplate, 0, 0L, 0L);
+		TransferSagaOrchestrator replicaB = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, failingCreditForB, eventStore, txTemplate, 0, 0L, 0L);
+
+		java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+		try {
+			var fA = pool.submit(() -> replicaA.resume(transferId, 0, 3));
+			assertThat(aPausedBeforeDstCredit.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+			try {
+				replicaB.resume(transferId, 3, 3);
+			} finally {
+				bFinished.countDown();
+			}
+			fA.get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+			long srcBal = walletRepository.load(sourceId).orElseThrow().balance().amount();
+			long dstBal = walletRepository.load(destId).orElseThrow().balance().amount();
+			// Strictly conserve total money (100,000 VND); never 200,000 VND double-credit
+			assertThat(srcBal + dstBal).isEqualTo(100_000L);
+		} finally {
+			pool.shutdownNow();
+		}
+	}
+
+	@Test
+	void abortsBeforeWalletOperationsAndNeverMutatesWalletsWhenLeaseIsNoLongerHeld() {
+		UUID sourceId = openFundedWallet(500_000L);
+		UUID destId = openFundedWallet(0L);
+		WalletCommandHandler strictNoCallWalletCmd = mock(WalletCommandHandler.class);
+		TransferSagaStateStore lostLeaseStore = mock(TransferSagaStateStore.class);
+		UUID token = UUID.randomUUID();
+		org.mockito.Mockito.when(lostLeaseStore.tryAcquireLease(org.mockito.ArgumentMatchers.any(),
+				org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of(token));
+		org.mockito.Mockito.when(lostLeaseStore.isLeaseHeld(org.mockito.ArgumentMatchers.any(),
+				org.mockito.ArgumentMatchers.eq(token))).thenReturn(false);
+
+		TransferSagaOrchestrator guardedOrch = new TransferSagaOrchestrator(transferRepository, lostLeaseStore,
+				walletRepository, strictNoCallWalletCmd, eventStore, txTemplate, 0, 0L, 0L);
+
+		UUID initiatedId = UUID.randomUUID();
+		transferRepository.save(Transfer.initiate(initiatedId, sourceId, destId, Money.vnd(100_000L),
+				TransferType.STANDARD, null));
+		assertThat(guardedOrch.resume(initiatedId, 0, 3).status()).isEqualTo(TransferStatus.INITIATED);
+
+		UUID debitedId = UUID.randomUUID();
+		Transfer debited = Transfer.initiate(debitedId, sourceId, destId, Money.vnd(100_000L),
+				TransferType.STANDARD, null);
+		debited.markDebitCompleted();
+		transferRepository.save(debited);
+		assertThat(guardedOrch.resume(debitedId, 0, 3).status()).isEqualTo(TransferStatus.DEBITED);
+
+		UUID reversingId = UUID.randomUUID();
+		Transfer reversing = Transfer.initiate(reversingId, sourceId, destId, Money.vnd(100_000L),
+				TransferType.STANDARD, null);
+		reversing.markDebitCompleted();
+		reversing.startCompensation("CREDIT_FAILED");
+		transferRepository.save(reversing);
+		assertThat(guardedOrch.resume(reversingId, 0, 3).status()).isEqualTo(TransferStatus.REVERSING);
+
+		org.mockito.Mockito.verifyNoInteractions(strictNoCallWalletCmd);
+		org.mockito.Mockito.verify(lostLeaseStore, org.mockito.Mockito.times(3)).releaseLease(
+				org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(token));
+	}
+
+	@Test
+	void multiInstanceRaceBetweenRecoveryClaimAndConcurrentAdvanceNeverCausesDoubleCredit() throws Exception {
+		UUID sourceId = openFundedWallet(100_000L);
+		UUID destId = openFundedWallet(0L);
+		UUID transferId = UUID.randomUUID();
+
+		Transfer initial = Transfer.initiate(transferId, sourceId, destId, Money.vnd(100_000L),
+				TransferType.STANDARD, null);
+		transferRepository.save(initial);
+		sagaStateStore.insertInitiated(transferId, sourceId, destId, Money.vnd(100_000L), TransferType.STANDARD, null,
+				200_000_000L);
+		walletHandler.debit(sourceId, transferId, Money.vnd(100_000L),
+				TransferSagaOrchestrator.TRANSFER_CLEARING_ACCOUNT, AccountType.CLEARING);
+		initial.markDebitCompleted();
+		transferRepository.save(initial);
+		sagaStateStore.updateStatus(transferId, TransferStatus.DEBITED, null);
+
+		// Simulate another worker holding an active lease via claimStuckForRetry (4-arg resume)
+		// while a concurrent replica invokes advance() via idempotent transfer() retry.
+		UUID claimedToken = sagaStateStore.tryAcquireLease(transferId, Duration.ofSeconds(60)).orElseThrow();
+		CountDownLatch enteredCredit = new CountDownLatch(1);
+		CountDownLatch concurrentAdvanceDone = new CountDownLatch(1);
+
+		WalletCommandHandler pausingCredit = new WalletCommandHandler(walletRepository, eventStore) {
+			@Override
+			public ApplyResult credit(UUID walletId, UUID transactionId, Money amount, String counterpartAccountId,
+					AccountType counterpartType) {
+				enteredCredit.countDown();
+				try {
+					concurrentAdvanceDone.await(2, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+				return super.credit(walletId, transactionId, amount, counterpartAccountId, counterpartType);
+			}
+		};
+
+		TransferSagaOrchestrator recoveryReplica = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, pausingCredit, eventStore, txTemplate, 0, 0L, 0L);
+		TransferSagaOrchestrator httpReplica = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, walletHandler, eventStore, txTemplate, 0, 0L, 0L);
+
+		var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+		try {
+			var recoveryFuture = pool.submit(() -> recoveryReplica.resume(transferId, 1, 3, claimedToken));
+			assertThat(enteredCredit.await(5, TimeUnit.SECONDS)).isTrue();
+
+			Transfer httpResult = httpReplica.transfer(transferId, sourceId, destId, Money.vnd(100_000L));
+			concurrentAdvanceDone.countDown();
+			assertThat(httpResult.status()).isEqualTo(TransferStatus.DEBITED);
+			assertThat(recoveryFuture.get(5, TimeUnit.SECONDS).status()).isEqualTo(TransferStatus.COMPLETED);
+
+			long srcBal = walletRepository.load(sourceId).orElseThrow().balance().amount();
+			long dstBal = walletRepository.load(destId).orElseThrow().balance().amount();
+			assertThat(srcBal).isZero();
+			assertThat(dstBal).isEqualTo(100_000L);
+		} finally {
+			concurrentAdvanceDone.countDown();
+			pool.shutdownNow();
+		}
 	}
 }

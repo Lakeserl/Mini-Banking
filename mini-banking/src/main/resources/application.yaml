@@ -57,6 +57,7 @@ transfer:
     max-contention-retries: 12
     contention-backoff-min-ms: 5
     contention-backoff-max-ms: 25
+    lease-seconds: 60
   recovery:
     enabled: true
     poll-interval-ms: 10000

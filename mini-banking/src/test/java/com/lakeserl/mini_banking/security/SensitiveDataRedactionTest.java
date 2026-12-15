@@ -99,6 +99,9 @@ class SensitiveDataRedactionTest {
 			return null;
 		}).when(tx).executeWithoutResult(any());
 		when(eventStore.findEvent(any())).thenReturn(Optional.empty());
+		when(sagaStore.tryAcquireLease(any(), any())).thenAnswer(inv -> Optional.of(UUID.randomUUID()));
+		when(sagaStore.isLeaseHeld(any(), any())).thenReturn(true);
+		when(sagaStore.updateStatusIfLeaseHeld(any(), any(), any(), any(), any())).thenReturn(true);
 
 		TransferSagaOrchestrator orchestrator = new TransferSagaOrchestrator(
 				transferRepo, sagaStore, walletRepo, walletCmd, eventStore, tx, 0, 0, 0);
@@ -208,7 +211,7 @@ class SensitiveDataRedactionTest {
 
 		when(jdbc.query(anyString(), any(RowMapper.class), anyString())).thenReturn(List.of());
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), eq(transferId))).thenReturn(Boolean.FALSE);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(sourceId), any())).thenReturn(180_123_456L);
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(sourceId))).thenReturn(180_123_456L);
 
 		assertThatThrownBy(() -> store.insertInitiated(
 				transferId, sourceId, destId, Money.vnd(30_000_000L), TransferType.STANDARD, null, 200_000_000L))

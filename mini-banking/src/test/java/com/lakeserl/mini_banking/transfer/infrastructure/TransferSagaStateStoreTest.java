@@ -65,13 +65,14 @@ class TransferSagaStateStoreTest {
 		assertThat(columns).containsExactlyInAnyOrder(
 				"transfer_id", "source_wallet_id", "dest_wallet_id", "amount", "currency",
 				"transfer_type", "original_transfer_id", "status", "retry_count", "failure_reason",
-				"created_at", "updated_at");
+				"created_at", "updated_at", "lease_token", "lease_expires_at");
 
 		List<String> indexes = jdbc.queryForList(
 				"SELECT indexname FROM pg_indexes WHERE tablename = 'transfer_saga_state'",
 				String.class);
 		assertThat(indexes).contains(
 				"idx_transfer_saga_stuck",
+				"idx_transfer_saga_stuck_lease",
 				"idx_transfer_saga_source_created",
 				"uq_transfer_active_refund");
 
@@ -406,6 +407,95 @@ class TransferSagaStateStoreTest {
 			assertThat(summary.status()).isEqualTo(TransferStatus.REVERSING);
 			assertThat(summary.retryCount()).isEqualTo(2);
 		});
+	}
+
+	@Test
+	void fencedLeaseLifecycleEnforcesExclusivityFencingAndRecoveryExclusion() {
+		UUID transferId = UUID.randomUUID();
+		insertRow(transferId, UUID.randomUUID(), UUID.randomUUID(), 50_000L, TransferType.STANDARD, null,
+				TransferStatus.INITIATED, clock.instant().minusSeconds(60));
+
+		// First caller acquires lease; second caller is rejected while lease is active
+		UUID tokenA = store.tryAcquireLease(transferId, Duration.ofSeconds(60)).orElseThrow();
+		assertThat(store.isLeaseHeld(transferId, tokenA)).isTrue();
+		assertThat(store.tryAcquireLease(transferId, Duration.ofSeconds(60))).isEmpty();
+		// Active lease excludes saga from findStuck and claimStuckForRetry
+		assertThat(store.findStuck(Duration.ofSeconds(30), 10)).isEmpty();
+		assertThat(store.claimStuckForRetry(transferId, Duration.ofSeconds(30), Duration.ofSeconds(60))).isEmpty();
+
+		// Wrong token cannot fence-update or release
+		UUID wrongToken = UUID.randomUUID();
+		assertThat(store.isLeaseHeld(transferId, wrongToken)).isFalse();
+		assertThat(store.updateStatusIfLeaseHeld(transferId, wrongToken, TransferStatus.DEBITED, null,
+				Duration.ofSeconds(60))).isFalse();
+		store.releaseLease(transferId, wrongToken);
+		assertThat(store.isLeaseHeld(transferId, tokenA)).isTrue();
+
+		// Valid token transitions status and renews lease
+		assertThat(store.updateStatusIfLeaseHeld(transferId, tokenA, TransferStatus.DEBITED, null,
+				Duration.ofSeconds(60))).isTrue();
+		assertThat(store.findById(transferId)).get().extracting(TransferSagaSummary::status)
+				.isEqualTo(TransferStatus.DEBITED);
+
+		// Releasing lease allows recovery to claim once stuck
+		store.releaseLease(transferId, tokenA);
+		assertThat(store.isLeaseHeld(transferId, tokenA)).isFalse();
+		jdbc.update("UPDATE transfer_saga_state SET updated_at = ? WHERE transfer_id = ?",
+				OffsetDateTime.ofInstant(clock.instant().minusSeconds(60), ZoneOffset.UTC), transferId);
+
+		TransferSagaStateStore.ClaimedStuckSaga claimed = store
+				.claimStuckForRetry(transferId, Duration.ofSeconds(30), Duration.ofSeconds(60)).orElseThrow();
+		assertThat(claimed.retryCount()).isEqualTo(1);
+		assertThat(store.isLeaseHeld(transferId, claimed.leaseToken())).isTrue();
+		// Stale tokenA still fenced out
+		assertThat(store.updateStatusIfLeaseHeld(transferId, tokenA, TransferStatus.COMPLETED, null,
+				Duration.ofSeconds(60))).isFalse();
+
+		// Terminal transition clears lease
+		assertThat(store.updateStatusIfLeaseHeld(transferId, claimed.leaseToken(), TransferStatus.COMPLETED, null,
+				Duration.ofSeconds(60))).isTrue();
+		assertThat(store.isLeaseHeld(transferId, claimed.leaseToken())).isFalse();
+		assertThat(store.tryAcquireLease(transferId, Duration.ofSeconds(60))).isEmpty();
+	}
+
+	@Test
+	void naturalLeaseExpirationOnPostgresClockReopensRecoveryAndFencesOriginalHolder() throws Exception {
+		UUID transferId = UUID.randomUUID();
+		insertRow(transferId, UUID.randomUUID(), UUID.randomUUID(), 50_000L, TransferType.STANDARD, null,
+				TransferStatus.DEBITED, clock.instant().minusSeconds(60));
+
+		// Real-time sub-second lease on PG16 clock expires naturally without releaseLease()
+		UUID shortLivedToken = store.tryAcquireLease(transferId, Duration.ofMillis(80)).orElseThrow();
+		assertThat(store.isLeaseHeld(transferId, shortLivedToken)).isTrue();
+		long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (store.isLeaseHeld(transferId, shortLivedToken) && System.nanoTime() < deadlineNanos) {
+			Thread.sleep(25);
+		}
+		assertThat(store.isLeaseHeld(transferId, shortLivedToken)).isFalse();
+		assertThat(store.updateStatusIfLeaseHeld(transferId, shortLivedToken, TransferStatus.COMPLETED, null,
+				Duration.ofSeconds(60))).isFalse();
+		assertThat(store.findById(transferId)).get().extracting(TransferSagaSummary::status)
+				.isEqualTo(TransferStatus.DEBITED);
+		assertThat(store.findStuck(Duration.ofSeconds(30), 10))
+				.extracting(StuckSaga::transferId)
+				.containsExactly(transferId);
+
+		// Recovery claims the naturally-expired lease; stale holder stays fenced out
+		TransferSagaStateStore.ClaimedStuckSaga recovered = store
+				.claimStuckForRetry(transferId, Duration.ofSeconds(30), Duration.ofSeconds(60)).orElseThrow();
+		assertThat(recovered.retryCount()).isEqualTo(1);
+		assertThat(recovered.leaseToken()).isNotEqualTo(shortLivedToken);
+		assertThat(store.isLeaseHeld(transferId, shortLivedToken)).isFalse();
+		assertThat(store.updateStatusIfLeaseHeld(transferId, shortLivedToken, TransferStatus.COMPLETED, null,
+				Duration.ofSeconds(60))).isFalse();
+
+		// Backdated expired lease (recent updated_at) can also be reclaimed directly by tryAcquireLease
+		jdbc.update("UPDATE transfer_saga_state SET lease_expires_at = now() - interval '1 second' WHERE transfer_id = ?",
+				transferId);
+		assertThat(store.isLeaseHeld(transferId, recovered.leaseToken())).isFalse();
+		UUID reclaimedToken = store.tryAcquireLease(transferId, Duration.ofSeconds(60)).orElseThrow();
+		assertThat(reclaimedToken).isNotEqualTo(recovered.leaseToken());
+		assertThat(store.isLeaseHeld(transferId, reclaimedToken)).isTrue();
 	}
 
 	private void insertRow(UUID transferId, UUID source, UUID dest, long amount, TransferType type,
