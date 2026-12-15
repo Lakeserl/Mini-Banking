@@ -166,4 +166,25 @@ class QueryProjectorsPostgresTest {
 				new com.lakeserl.mini_banking.transfer.domain.events.TransferCompleted(missingId), ts))
 				.isInstanceOf(IllegalStateException.class);
 	}
+
+	@Test
+	void withdrawalDebitedBarrierEventIsProjectedAsNoOpKeepingPendingStatus() {
+		UUID withdrawalId = UUID.randomUUID();
+		UUID walletId = UUID.randomUUID();
+		Instant ts = Instant.parse("2026-11-23T03:00:00Z");
+
+		txHistoryProjector.project(UUID.randomUUID(),
+				new com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalRequested(
+						withdrawalId, walletId, Money.vnd(200_000L), "****5678", null),
+				ts);
+		boolean applied = txHistoryProjector.project(UUID.randomUUID(),
+				new com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalDebited(withdrawalId),
+				ts.plusSeconds(1));
+
+		assertThat(applied).isTrue();
+		String status = jdbc.queryForObject(
+				"SELECT status FROM transaction_history WHERE transaction_id = ?",
+				String.class, withdrawalId);
+		assertThat(status).isEqualTo("PENDING");
+	}
 }

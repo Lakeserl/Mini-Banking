@@ -32,6 +32,7 @@ import com.lakeserl.mini_banking.transfer.domain.events.TransferDebitCompleted;
 import com.lakeserl.mini_banking.transfer.domain.events.TransferFailed;
 import com.lakeserl.mini_banking.transfer.domain.events.TransferInitiated;
 import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalConfirmed;
+import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalDebited;
 import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalFailed;
 import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalRequested;
 
@@ -163,6 +164,9 @@ public class TransactionHistoryProjector {
 						e.withdrawalId(), e.walletId(), "WITHDRAWAL", "OUT",
 						e.amount().amount(), e.amount().currency().name(), "PENDING",
 						null, maskAccount(e.bankAccount()), null, null, ts, ts);
+				case WithdrawalDebited ignored -> {
+					// Pre-payout durability barrier; status stays PENDING until WithdrawalConfirmed or WithdrawalFailed.
+				}
 				case WithdrawalConfirmed e -> {
 					updateStatus(e.withdrawalId(), "CONFIRMED", e.bankReference(), null, ts);
 					incrementDailyReport(e.withdrawalId(), occurredAt, ts);
@@ -243,6 +247,7 @@ public class TransactionHistoryProjector {
 			case DepositConfirmed e -> Objects.requireNonNull(e.depositId(), "depositId");
 			case DepositFailed e -> Objects.requireNonNull(e.depositId(), "depositId");
 			case WithdrawalRequested e -> validateAmount(e.withdrawalId(), e.walletId(), e.amount());
+			case WithdrawalDebited e -> Objects.requireNonNull(e.withdrawalId(), "withdrawalId");
 			case WithdrawalConfirmed e -> Objects.requireNonNull(e.withdrawalId(), "withdrawalId");
 			case WithdrawalFailed e -> Objects.requireNonNull(e.withdrawalId(), "withdrawalId");
 			case TransferInitiated e -> {

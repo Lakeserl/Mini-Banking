@@ -20,6 +20,7 @@ import com.lakeserl.mini_banking.shared.domain.TransactionLimitExceededException
 import com.lakeserl.mini_banking.shared.eventsourcing.StoredEvent;
 import com.lakeserl.mini_banking.wallet.domain.exceptions.InvalidAmountException;
 import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalConfirmed;
+import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalDebited;
 import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalFailed;
 import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalRequested;
 
@@ -44,6 +45,7 @@ public final class Withdrawal extends AggregateRoot {
 	private String bankAccountHash;
 	private String bankReference;
 	private WithdrawalStatus status;
+	private boolean walletDebited;
 	private String failureReason;
 
 	private Withdrawal() {
@@ -187,10 +189,21 @@ public final class Withdrawal extends AggregateRoot {
 	private UUID withdrawalIdFrom(DomainEvent event) {
 		return switch (event) {
 			case WithdrawalRequested e -> e.withdrawalId();
+			case WithdrawalDebited e -> e.withdrawalId();
 			case WithdrawalConfirmed e -> e.withdrawalId();
 			case WithdrawalFailed e -> e.withdrawalId();
 			default -> throw new IllegalArgumentException("Unknown withdrawal event: " + event.getClass());
 		};
+	}
+
+	public void markWalletDebited() {
+		if (status == WithdrawalStatus.FAILED) {
+			throw new IllegalStateException("Withdrawal " + withdrawalId + " is already in terminal state FAILED");
+		}
+		if (walletDebited || status == WithdrawalStatus.CONFIRMED) {
+			return;
+		}
+		raise(eventId(withdrawalId, WithdrawalDebited.class), new WithdrawalDebited(withdrawalId), withdrawalId, null);
 	}
 
 	public void confirm(String bankReference) {
@@ -201,6 +214,14 @@ public final class Withdrawal extends AggregateRoot {
 		requirePending();
 		raise(eventId(withdrawalId, WithdrawalConfirmed.class), new WithdrawalConfirmed(withdrawalId, bankReference),
 				withdrawalId, null);
+	}
+
+	public void failPreDebit(String reason) {
+		if (walletDebited) {
+			throw new IllegalStateException(
+					"Cannot fail pre-debit after wallet debited for withdrawal " + withdrawalId);
+		}
+		fail(reason);
 	}
 
 	public void fail(String reason) {
@@ -252,6 +273,10 @@ public final class Withdrawal extends AggregateRoot {
 		return status;
 	}
 
+	public boolean isWalletDebited() {
+		return walletDebited;
+	}
+
 	public String failureReason() {
 		return failureReason;
 	}
@@ -277,6 +302,11 @@ public final class Withdrawal extends AggregateRoot {
 				bankAccount = e.bankAccount();
 				bankAccountHash = e.bankAccountHash();
 				status = WithdrawalStatus.PENDING;
+			}
+			case WithdrawalDebited e -> {
+				requireInitialized(e.withdrawalId());
+				requirePending();
+				walletDebited = true;
 			}
 			case WithdrawalConfirmed e -> {
 				requireInitialized(e.withdrawalId());

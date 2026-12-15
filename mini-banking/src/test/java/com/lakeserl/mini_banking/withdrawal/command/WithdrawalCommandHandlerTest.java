@@ -84,6 +84,10 @@ class WithdrawalCommandHandlerTest {
 		assertThat(withdrawalRepository.load(withdrawalId)).get().extracting(w -> w.status())
 				.isEqualTo(WithdrawalStatus.CONFIRMED);
 		assertThat(walletRepository.load(walletId)).get().extracting(w -> w.balance()).isEqualTo(Money.vnd(600_000));
+		Integer barrierCount = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM events WHERE aggregate_id = ? AND event_type = 'WithdrawalDebited'",
+				Integer.class, withdrawalId);
+		assertThat(barrierCount).isEqualTo(1);
 	}
 
 	@Test

@@ -700,4 +700,241 @@ class WithdrawalCommandHandlerUnitTest {
 				.hasMessageContaining("bankAccount length");
 		verify(withdrawalRepository, never()).load(withdrawalId);
 	}
+
+	@Test
+	void multiInstanceRaceBetweenWithdrawAndReconcileNeverCausesDoubleSpend() throws Exception {
+		InMemoryRaceEventStore inMemoryStore = new InMemoryRaceEventStore();
+		var walletCmd = new WalletCommandHandler(new WalletRepository(inMemoryStore, mockSnapshotStore(),
+				mock(com.lakeserl.mini_banking.shared.eventsourcing.EventSerializer.class), 100), inMemoryStore);
+		var realWalletRepo = new WalletRepository(inMemoryStore, mockSnapshotStore(),
+				mock(com.lakeserl.mini_banking.shared.eventsourcing.EventSerializer.class), 100);
+		var realWdRepo = new WithdrawalRepository(inMemoryStore);
+		var realBank = new InMemoryMockBankGateway(
+				java.time.Clock.fixed(Instant.parse("2026-12-15T10:00:00Z"), java.time.ZoneOffset.UTC));
+
+		UUID walletId = walletCmd.openWallet(UUID.randomUUID(), Currency.VND);
+		walletCmd.credit(walletId, UUID.randomUUID(), Money.vnd(10_000_000),
+				WithdrawalCommandHandler.BANK_SETTLEMENT_ACCOUNT, AccountType.SETTLEMENT);
+
+		UUID wdId = UUID.randomUUID();
+		realWdRepo.save(Withdrawal.request(wdId, walletId, Money.vnd(10_000_000), "12345678", TEST_PEPPER));
+
+		CountDownLatch bReadyToSaveFailed = new CountDownLatch(1);
+		CountDownLatch aReachedPayoutOrDone = new CountDownLatch(1);
+		CountDownLatch bDone = new CountDownLatch(1);
+
+		MockBankGateway pausingBankForA = new MockBankGateway() {
+			@Override public DepositVerificationResult verifyDeposit(UUID id, Money a, String r) { return realBank.verifyDeposit(id, a, r); }
+			@Override public Optional<BankTransaction> findPayout(UUID id) { return realBank.findPayout(id); }
+			@Override public Optional<BankTransaction> findTransaction(String r) { return realBank.findTransaction(r); }
+			@Override public List<BankStatementEntry> getDailyStatement(java.time.LocalDate d, java.time.ZoneId z) { return realBank.getDailyStatement(d, z); }
+			@Override public PayoutResult payout(UUID id, Money a, String acct) {
+				aReachedPayoutOrDone.countDown();
+				try { bDone.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+				return realBank.payout(id, a, acct);
+			}
+		};
+
+		WithdrawalCommandHandler replicaA = new WithdrawalCommandHandler(realWdRepo, realWalletRepo, walletCmd,
+				pausingBankForA, inMemoryStore, 3, TEST_PEPPER);
+		WithdrawalCommandHandler replicaB = new WithdrawalCommandHandler(realWdRepo, realWalletRepo, walletCmd,
+				realBank, inMemoryStore, 3, TEST_PEPPER);
+
+		AtomicReference<Thread> bThread = new AtomicReference<>();
+		inMemoryStore.beforeAppendHook.set(() -> {
+			if (Thread.currentThread() == bThread.get()) {
+				inMemoryStore.beforeAppendHook.set(null);
+				bReadyToSaveFailed.countDown();
+				try { aReachedPayoutOrDone.await(2, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+			}
+		});
+
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<ReconcileOutcome> fB = pool.submit(() -> {
+				bThread.set(Thread.currentThread());
+				try {
+					return replicaB.reconcilePendingWithdrawal(wdId);
+				} finally {
+					bDone.countDown();
+				}
+			});
+			assertThat(bReadyToSaveFailed.await(5, TimeUnit.SECONDS)).isTrue();
+
+			Future<WithdrawalStatus> fA = pool.submit(() -> {
+				try {
+					return replicaA.withdraw(wdId, walletId, Money.vnd(10_000_000), "12345678");
+				} finally {
+					aReachedPayoutOrDone.countDown();
+				}
+			});
+
+			fB.get(5, TimeUnit.SECONDS);
+			fA.get(5, TimeUnit.SECONDS);
+
+			long finalWalletBalance = realWalletRepo.load(walletId).orElseThrow().balance().amount();
+			long bankPaidOut = realBank.findPayout(wdId)
+					.filter(tx -> "SUCCESS".equals(tx.status()))
+					.map(tx -> tx.amount().amount())
+					.orElse(0L);
+			// Money conservation: wallet balance + bank payout MUST equal initial 10,000,000 VND (never 20M double-spend)
+			assertThat(finalWalletBalance + bankPaidOut).isEqualTo(10_000_000L);
+		} finally {
+			pool.shutdownNow();
+		}
+	}
+
+	@Test
+	void multiInstanceRaceWhereReconcileWinsV2PreventsBankPayoutAfterWalletDebit() throws Exception {
+		InMemoryRaceEventStore inMemoryStore = new InMemoryRaceEventStore();
+		var snapStore = mockSnapshotStore();
+		var serializer = mock(com.lakeserl.mini_banking.shared.eventsourcing.EventSerializer.class);
+		var realWalletRepo = new WalletRepository(inMemoryStore, snapStore, serializer, 100);
+		var walletCmd = new WalletCommandHandler(realWalletRepo, inMemoryStore);
+		var realWdRepo = new WithdrawalRepository(inMemoryStore);
+		var realBank = new InMemoryMockBankGateway(
+				java.time.Clock.fixed(Instant.parse("2026-12-15T10:00:00Z"), java.time.ZoneOffset.UTC));
+
+		UUID walletId = walletCmd.openWallet(UUID.randomUUID(), Currency.VND);
+		walletCmd.credit(walletId, UUID.randomUUID(), Money.vnd(10_000_000),
+				WithdrawalCommandHandler.BANK_SETTLEMENT_ACCOUNT, AccountType.SETTLEMENT);
+
+		UUID wdId = UUID.randomUUID();
+		realWdRepo.save(Withdrawal.request(wdId, walletId, Money.vnd(10_000_000), "12345678", TEST_PEPPER));
+
+		WithdrawalCommandHandler replicaA = new WithdrawalCommandHandler(realWdRepo, realWalletRepo, walletCmd,
+				realBank, inMemoryStore, 3, TEST_PEPPER);
+		WithdrawalCommandHandler replicaB = new WithdrawalCommandHandler(realWdRepo, realWalletRepo, walletCmd,
+				realBank, inMemoryStore, 3, TEST_PEPPER);
+
+		// Replica B stalls after inspecting !isWalletDebited while Replica A debits Wallet,
+		// then Replica A pauses right before saving WithdrawalDebited(v2) so Replica B wins WithdrawalFailed(v2).
+		CountDownLatch bReadyBeforeFailedSave = new CountDownLatch(1);
+		CountDownLatch aPausedBeforeBarrier = new CountDownLatch(1);
+		CountDownLatch bFinished = new CountDownLatch(1);
+
+		AtomicReference<Thread> aThread = new AtomicReference<>();
+		AtomicReference<Thread> bThread = new AtomicReference<>();
+		AtomicBoolean bHooked = new AtomicBoolean(false);
+		inMemoryStore.beforeAppendHook.set(() -> {
+			Thread current = Thread.currentThread();
+			if (current == bThread.get() && bHooked.compareAndSet(false, true)) {
+				bReadyBeforeFailedSave.countDown();
+				try {
+					aPausedBeforeBarrier.await(5, TimeUnit.SECONDS);
+					Thread.sleep(20);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			} else if (current == aThread.get()
+					&& inMemoryStore.findEvent(Wallet.debitEventId(wdId, walletId)).isPresent()) {
+				aPausedBeforeBarrier.countDown();
+				try {
+					bFinished.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		});
+
+		ExecutorService pool = Executors.newFixedThreadPool(2);
+		try {
+			Future<ReconcileOutcome> fB = pool.submit(() -> {
+				bThread.set(Thread.currentThread());
+				try {
+					return replicaB.reconcilePendingWithdrawal(wdId);
+				} finally {
+					bFinished.countDown();
+				}
+			});
+			assertThat(bReadyBeforeFailedSave.await(5, TimeUnit.SECONDS)).isTrue();
+
+			Future<WithdrawalStatus> fA = pool.submit(() -> {
+				aThread.set(Thread.currentThread());
+				try {
+					return replicaA.withdraw(wdId, walletId, Money.vnd(10_000_000), "12345678");
+				} finally {
+					aPausedBeforeBarrier.countDown();
+				}
+			});
+
+			assertThat(fB.get(5, TimeUnit.SECONDS)).isEqualTo(ReconcileOutcome.SETTLED);
+			assertThat(fA.get(5, TimeUnit.SECONDS)).isEqualTo(WithdrawalStatus.FAILED);
+			assertThat(realBank.findPayout(wdId)).isEmpty();
+			assertThat(realWalletRepo.load(walletId)).get().extracting(Wallet::balance)
+					.isEqualTo(Money.vnd(10_000_000));
+		} finally {
+			pool.shutdownNow();
+		}
+	}
+
+	private static com.lakeserl.mini_banking.shared.eventsourcing.PostgresSnapshotStore mockSnapshotStore() {
+		var snapStore = mock(com.lakeserl.mini_banking.shared.eventsourcing.PostgresSnapshotStore.class);
+		when(snapStore.find(any(), org.mockito.ArgumentMatchers.anyInt())).thenReturn(Optional.empty());
+		return snapStore;
+	}
+
+	private static final class InMemoryRaceEventStore implements EventStore {
+		private final java.util.Map<UUID, List<StoredEvent>> streams = new java.util.concurrent.ConcurrentHashMap<>();
+		private final java.util.Map<UUID, StoredEvent> byEventId = new java.util.concurrent.ConcurrentHashMap<>();
+		final AtomicReference<Runnable> beforeAppendHook = new AtomicReference<>();
+
+		@Override
+		public void append(UUID aggregateId, String aggregateType, long expectedVersion,
+				List<com.lakeserl.mini_banking.shared.domain.PendingEvent> events) {
+			Runnable hook = beforeAppendHook.get();
+			if (hook != null) {
+				hook.run();
+			}
+			synchronized (this) {
+				List<StoredEvent> stream = streams.computeIfAbsent(aggregateId, k -> new java.util.ArrayList<>());
+				long currentVersion = stream.isEmpty() ? 0L : stream.getLast().version();
+				if (currentVersion != expectedVersion) {
+					throw new com.lakeserl.mini_banking.shared.eventsourcing.OptimisticConcurrencyException(
+							"Expected " + expectedVersion + " got " + currentVersion);
+				}
+				long v = expectedVersion;
+				for (var pe : events) {
+					if (byEventId.containsKey(pe.eventId())) {
+						throw new com.lakeserl.mini_banking.shared.eventsourcing.DuplicateEventException(
+								pe.eventId(), null);
+					}
+					v++;
+					StoredEvent se = new StoredEvent(pe.eventId(), aggregateId, aggregateType, v,
+							pe.event().getClass().getSimpleName(), 1, Instant.now(),
+							pe.correlationId(), pe.causationId(), pe.event());
+					stream.add(se);
+					byEventId.put(pe.eventId(), se);
+				}
+			}
+		}
+
+		@Override
+		public synchronized List<StoredEvent> load(UUID aggregateId, long afterVersion) {
+			return streams.getOrDefault(aggregateId, List.of()).stream()
+					.filter(e -> e.version() > afterVersion).toList();
+		}
+
+		@Override
+		public synchronized List<StoredEvent> load(UUID aggregateId, String aggregateType, long afterVersion) {
+			return streams.getOrDefault(aggregateId, List.of()).stream()
+					.filter(e -> aggregateType.equals(e.aggregateType()) && e.version() > afterVersion).toList();
+		}
+
+		@Override
+		public synchronized boolean contains(UUID eventId) {
+			return byEventId.containsKey(eventId);
+		}
+
+		@Override
+		public synchronized Optional<StoredEvent> findEvent(UUID eventId) {
+			return Optional.ofNullable(byEventId.get(eventId));
+		}
+
+		@Override
+		public synchronized long latestVersion(UUID aggregateId) {
+			List<StoredEvent> s = streams.getOrDefault(aggregateId, List.of());
+			return s.isEmpty() ? 0L : s.getLast().version();
+		}
+	}
 }

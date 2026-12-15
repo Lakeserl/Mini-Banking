@@ -177,8 +177,9 @@ public class WithdrawalCommandHandler {
 			if (!isWalletDebited(withdrawal.id(), withdrawal.walletId())) {
 				Withdrawal updated = reloadAndTransition(withdrawal.id(), current -> {
 					if (current.status() == WithdrawalStatus.PENDING
+							&& !current.isWalletDebited()
 							&& !isWalletDebited(current.id(), current.walletId())) {
-						current.fail(ABANDONED_PRE_DEBIT_REASON);
+						current.failPreDebit(ABANDONED_PRE_DEBIT_REASON);
 					}
 				});
 				if (updated.status() == WithdrawalStatus.CONFIRMED) {
@@ -286,8 +287,10 @@ public class WithdrawalCommandHandler {
 			if (!isWalletDebited(withdrawalId, walletId)) {
 				String reason = preDebitFailureReason(ex);
 				reloadAndTransition(withdrawalId, current -> {
-					if (current.status() == WithdrawalStatus.PENDING && !isWalletDebited(withdrawalId, walletId)) {
-						current.fail(reason);
+					if (current.status() == WithdrawalStatus.PENDING
+							&& !current.isWalletDebited()
+							&& !isWalletDebited(withdrawalId, walletId)) {
+						current.failPreDebit(reason);
 					}
 				});
 			}
@@ -326,10 +329,13 @@ public class WithdrawalCommandHandler {
 			}
 		}
 
-		// Re-check Withdrawal status before initiating payout so a concurrent FAILED/CONFIRMED transition
-		// on another instance never sends a payout for an already-terminal withdrawal.
-		Withdrawal latest = withdrawalRepository.load(withdrawalId)
-				.orElseThrow(() -> new IllegalStateException("Withdrawal not found: " + withdrawalId));
+		// Persist WithdrawalDebited barrier (v1 -> v2) before calling bank payout so a concurrent
+		// pre-debit fail on another instance cannot win after wallet debit and cause double-spend.
+		Withdrawal latest = reloadAndTransition(withdrawalId, current -> {
+			if (current.status() == WithdrawalStatus.PENDING && !current.isWalletDebited()) {
+				current.markWalletDebited();
+			}
+		});
 		if (latest.status() == WithdrawalStatus.CONFIRMED) {
 			return WithdrawalStatus.CONFIRMED;
 		}

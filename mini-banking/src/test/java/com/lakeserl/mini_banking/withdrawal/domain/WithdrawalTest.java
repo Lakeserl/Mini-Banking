@@ -200,4 +200,45 @@ class WithdrawalTest {
 		Withdrawal exactMin = Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(10_000), "  1234  ");
 		assertThat(exactMin.bankAccount()).isEqualTo("****");
 	}
+
+	@Test
+	void markWalletDebitedIsIdempotentBlocksFailPreDebitAllowsBankRejectionAndReplaysCleanly() {
+		UUID withdrawalId = UUID.randomUUID();
+		UUID walletId = UUID.randomUUID();
+		Withdrawal withdrawal = Withdrawal.request(withdrawalId, walletId, Money.vnd(250_000), "97043612345678");
+
+		assertThat(withdrawal.isWalletDebited()).isFalse();
+		withdrawal.markWalletDebited();
+		assertThat(withdrawal.isWalletDebited()).isTrue();
+		assertThat(withdrawal.status()).isEqualTo(WithdrawalStatus.PENDING);
+		assertThat(withdrawal.uncommittedEvents()).hasSize(2);
+
+		withdrawal.markWalletDebited();
+		assertThat(withdrawal.uncommittedEvents()).hasSize(2);
+
+		assertThatThrownBy(() -> withdrawal.failPreDebit("Abandoned before wallet debit"))
+				.isInstanceOf(IllegalStateException.class);
+
+		// Bank-confirmed REJECTED after debit must still be allowed
+		withdrawal.fail("Bank rejected payout");
+		assertThat(withdrawal.status()).isEqualTo(WithdrawalStatus.FAILED);
+
+		Withdrawal replayed = Withdrawal.fromHistory(
+				withdrawal.uncommittedEvents().stream().map(e -> e.event()).toList());
+		assertThat(replayed.isWalletDebited()).isTrue();
+		assertThat(replayed.status()).isEqualTo(WithdrawalStatus.FAILED);
+	}
+
+	@Test
+	void markWalletDebitedRejectsAlreadyFailedWithdrawalAndNoOpsOnConfirmed() {
+		Withdrawal failed = Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(100_000), "97043612345678");
+		failed.failPreDebit("Insufficient funds");
+		assertThatThrownBy(failed::markWalletDebited).isInstanceOf(IllegalStateException.class);
+
+		Withdrawal confirmed = Withdrawal.request(UUID.randomUUID(), UUID.randomUUID(), Money.vnd(100_000), "97043612345678");
+		confirmed.confirm("BANK-PAY-LEGACY");
+		confirmed.markWalletDebited();
+		assertThat(confirmed.status()).isEqualTo(WithdrawalStatus.CONFIRMED);
+		assertThat(confirmed.uncommittedEvents()).hasSize(2);
+	}
 }
