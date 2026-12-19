@@ -42,8 +42,9 @@ public class WalletQueryController {
 	public static final int MAX_LIMIT = 100;
 	public static final long MAX_REPORT_DAYS = 90;
 
-	public record WalletBalanceResponse(UUID walletId, UUID ownerId, long balance, String currency, String status,
-			long version, Instant updatedAt) {
+	public record WalletBalanceResponse(UUID walletId, UUID ownerId, long balance,
+			long ledgerBalance, long availableBalance, long holdAmount,
+			String currency, String status, long version, Instant updatedAt) {
 	}
 
 	public record TransactionItem(UUID transactionId, String txType, String direction, long amount, String currency,
@@ -131,8 +132,9 @@ public class WalletQueryController {
 	}
 
 	private static WalletBalanceResponse toBalanceResponse(WalletBalanceRow row) {
-		return new WalletBalanceResponse(row.walletId(), row.ownerId(), row.balance(), row.currency(),
-				row.status(), row.version(), row.updatedAt());
+		return new WalletBalanceResponse(row.walletId(), row.ownerId(), row.balance(),
+				row.ledgerBalance(), row.availableBalance(), row.holdAmount(),
+				row.currency(), row.status(), row.version(), row.updatedAt());
 	}
 
 	private DailyReportResponse toDailyResponse(DailyReportRow row) {

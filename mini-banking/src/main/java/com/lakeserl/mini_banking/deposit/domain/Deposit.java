@@ -1,6 +1,7 @@
 package com.lakeserl.mini_banking.deposit.domain;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -11,6 +12,7 @@ import com.lakeserl.mini_banking.deposit.domain.events.DepositFailed;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositRequested;
 import com.lakeserl.mini_banking.shared.domain.AggregateRoot;
 import com.lakeserl.mini_banking.shared.domain.Currency;
+import com.lakeserl.mini_banking.shared.domain.CurrencyNotEnabledException;
 import com.lakeserl.mini_banking.shared.domain.DeterministicIds;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
 import com.lakeserl.mini_banking.shared.domain.Money;
@@ -23,6 +25,7 @@ public final class Deposit extends AggregateRoot {
 
 	public static final int MAX_BANK_REFERENCE_LENGTH = 100;
 	public static final long MAX_SINGLE_DEPOSIT_VND = 50_000_000L;
+	public static final Map<Currency, Long> DEFAULT_MAX_SINGLE_DEPOSIT = Map.of(Currency.VND, MAX_SINGLE_DEPOSIT_VND);
 
 	private static final Pattern BANK_REFERENCE_PATTERN = Pattern.compile("\\A[A-Za-z0-9._-]{1,100}\\z");
 	private static final String RESERVED_PAYOUT_REFERENCE_PREFIX = "BANK-PAY-";
@@ -40,10 +43,16 @@ public final class Deposit extends AggregateRoot {
 	}
 
 	public static Deposit request(UUID depositId, UUID walletId, Money amount, String bankReference) {
+		return request(depositId, walletId, amount, bankReference, DEFAULT_MAX_SINGLE_DEPOSIT);
+	}
+
+	public static Deposit request(UUID depositId, UUID walletId, Money amount, String bankReference,
+			Map<Currency, Long> maxSingleByCurrency) {
 		Objects.requireNonNull(depositId, "depositId must not be null");
 		Objects.requireNonNull(walletId, "walletId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		Objects.requireNonNull(bankReference, "bankReference must not be null");
+		Objects.requireNonNull(maxSingleByCurrency, "maxSingleByCurrency must not be null");
 		if (bankReference.isBlank()) {
 			throw new IllegalArgumentException("bankReference must not be blank");
 		}
@@ -58,15 +67,16 @@ public final class Deposit extends AggregateRoot {
 			throw new IllegalArgumentException(
 					"bankReference must not start with reserved prefix " + RESERVED_PAYOUT_REFERENCE_PREFIX);
 		}
-		if (amount.currency() != Currency.VND) {
-			throw new IllegalArgumentException("Unsupported deposit currency: " + amount.currency());
+		Long maxSingle = maxSingleByCurrency.get(amount.currency());
+		if (maxSingle == null) {
+			throw new CurrencyNotEnabledException(amount.currency());
 		}
 		if (!amount.isPositive()) {
 			throw new InvalidAmountException("Deposit amount must be positive but was " + amount.amount());
 		}
-		if (amount.amount() > MAX_SINGLE_DEPOSIT_VND) {
+		if (amount.amount() > maxSingle) {
 			throw new TransactionLimitExceededException(
-					"Deposit amount exceeds single-transaction limit of " + MAX_SINGLE_DEPOSIT_VND + " VND");
+					"Deposit amount exceeds single-transaction limit of " + maxSingle + " " + amount.currency());
 		}
 		Deposit deposit = new Deposit();
 		deposit.raise(eventId(depositId, DepositRequested.class),

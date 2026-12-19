@@ -50,9 +50,6 @@ public final class Wallet extends AggregateRoot {
 		Objects.requireNonNull(walletId, "walletId must not be null");
 		Objects.requireNonNull(ownerId, "ownerId must not be null");
 		Objects.requireNonNull(currency, "currency must not be null");
-		if (currency != Currency.VND) {
-			throw new IllegalArgumentException("Unsupported wallet currency: " + currency);
-		}
 		Wallet wallet = new Wallet();
 		wallet.raise(UUID.randomUUID(), new WalletOpened(walletId, ownerId, currency), walletId, null);
 		return wallet;
@@ -96,7 +93,7 @@ public final class Wallet extends AggregateRoot {
 
 	public static Wallet fromSnapshot(WalletSnapshot snapshot, long version) {
 		Objects.requireNonNull(snapshot, "snapshot must not be null");
-		if (version < 1 || snapshot.walletId() == null || snapshot.ownerId() == null || snapshot.currency() != Currency.VND
+		if (version < 1 || snapshot.walletId() == null || snapshot.ownerId() == null || snapshot.currency() == null
 				|| snapshot.status() == null || snapshot.balance() < 0) {
 			throw new IllegalArgumentException("Snapshot contains invalid wallet state or version");
 		}
@@ -150,7 +147,7 @@ public final class Wallet extends AggregateRoot {
 		Objects.requireNonNull(counterpartType, "counterpartType must not be null");
 		requireValidAmount(amount);
 		raise(creditEventId(transactionId, walletId),
-				new WalletCredited(walletId, amount, transactionId, counterpartAccountId, counterpartType),
+				new WalletCredited(walletId, amount, transactionId, counterpartAccountId, counterpartType, Boolean.TRUE),
 				transactionId, null);
 	}
 
@@ -247,9 +244,6 @@ public final class Wallet extends AggregateRoot {
 				Objects.requireNonNull(e.walletId(), "WalletOpened.walletId must not be null");
 				Objects.requireNonNull(e.ownerId(), "WalletOpened.ownerId must not be null");
 				Objects.requireNonNull(e.currency(), "WalletOpened.currency must not be null");
-				if (e.currency() != Currency.VND) {
-					throw new IllegalStateException("Unsupported wallet currency in history: " + e.currency());
-				}
 				walletId = e.walletId();
 				ownerId = e.ownerId();
 				currency = e.currency();

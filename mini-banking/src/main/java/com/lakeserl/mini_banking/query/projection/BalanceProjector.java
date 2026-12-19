@@ -12,7 +12,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
 import com.lakeserl.mini_banking.shared.domain.Money;
 import com.lakeserl.mini_banking.wallet.domain.events.WalletCredited;
@@ -37,21 +36,31 @@ public class BalanceProjector {
 			""";
 
 	private static final String INSERT_WALLET_SQL = """
-			INSERT INTO wallet_balances (wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at)
-			VALUES (?, ?, ?, 0, 'ACTIVE', ?, ?)
+			INSERT INTO wallet_balances
+				(wallet_id, owner_id, currency, balance, ledger_balance, hold_amount, available_balance,
+				 status, aggregate_version, updated_at)
+			VALUES (?, ?, ?, 0, 0, 0, 0, 'ACTIVE', ?, ?)
 			ON CONFLICT (wallet_id) DO NOTHING
 			""";
 
 	private static final String CREDIT_WALLET_SQL = """
 			UPDATE wallet_balances
-			SET balance = balance + ?, aggregate_version = GREATEST(aggregate_version, ?), updated_at = ?
+			SET ledger_balance = ledger_balance + ?,
+			    available_balance = (ledger_balance + ?) - hold_amount,
+			    balance = (ledger_balance + ?) - hold_amount,
+			    aggregate_version = GREATEST(aggregate_version, ?),
+			    updated_at = ?
 			WHERE wallet_id = ?
 			""";
 
 	private static final String DEBIT_WALLET_SQL = """
 			UPDATE wallet_balances
-			SET balance = balance - ?, aggregate_version = GREATEST(aggregate_version, ?), updated_at = ?
-			WHERE wallet_id = ? AND balance >= ?
+			SET ledger_balance = ledger_balance - ?,
+			    available_balance = (ledger_balance - ?) - hold_amount,
+			    balance = (ledger_balance - ?) - hold_amount,
+			    aggregate_version = GREATEST(aggregate_version, ?),
+			    updated_at = ?
+			WHERE wallet_id = ? AND available_balance >= ? AND ledger_balance >= ?
 			""";
 
 	private static final String LOCK_WALLET_SQL = """
@@ -103,15 +112,17 @@ public class BalanceProjector {
 				case WalletOpened e -> jdbc.update(INSERT_WALLET_SQL, e.walletId(), e.ownerId(),
 						e.currency().name(), aggregateVersion, ts);
 				case WalletCredited e -> {
-					int updated = jdbc.update(CREDIT_WALLET_SQL, e.amount().amount(), aggregateVersion, ts,
+					long delta = e.amount().amount();
+					int updated = jdbc.update(CREDIT_WALLET_SQL, delta, delta, delta, aggregateVersion, ts,
 							e.walletId());
 					if (updated == 0) {
 						throw new IllegalStateException("Wallet balance row missing for credit: " + e.walletId());
 					}
 				}
 				case WalletDebited e -> {
-					int updated = jdbc.update(DEBIT_WALLET_SQL, e.amount().amount(), aggregateVersion, ts,
-							e.walletId(), e.amount().amount());
+					long delta = e.amount().amount();
+					int updated = jdbc.update(DEBIT_WALLET_SQL, delta, delta, delta, aggregateVersion, ts,
+							e.walletId(), delta, delta);
 					if (updated == 0) {
 						throw new IllegalStateException(
 								"Wallet balance row missing or insufficient for debit: " + e.walletId());
@@ -134,7 +145,7 @@ public class BalanceProjector {
 	private static void validateEvent(DomainEvent event) {
 		switch (event) {
 			case WalletOpened e -> {
-				if (e.walletId() == null || e.ownerId() == null || e.currency() != Currency.VND) {
+				if (e.walletId() == null || e.ownerId() == null || e.currency() == null) {
 					throw new IllegalArgumentException("Invalid WalletOpened event: " + e);
 				}
 			}
@@ -151,7 +162,7 @@ public class BalanceProjector {
 	}
 
 	private static void validateMovement(UUID walletId, Money amount) {
-		if (walletId == null || amount == null || !amount.isPositive() || amount.currency() != Currency.VND) {
+		if (walletId == null || amount == null || !amount.isPositive() || amount.currency() == null) {
 			throw new IllegalArgumentException("Invalid wallet movement for balance projection");
 		}
 	}

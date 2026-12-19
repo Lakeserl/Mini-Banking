@@ -5,10 +5,12 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.lakeserl.mini_banking.ledger.application.CurrencyCatalogService;
 import com.lakeserl.mini_banking.shared.domain.AccountType;
 import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
@@ -55,14 +57,18 @@ public class WalletCommandHandler {
 	private final WalletRepository repository;
 	private final EventStore eventStore;
 	private final int maxOptimisticRetries;
+	private final CurrencyCatalogService currencyCatalog;
 
 	public WalletCommandHandler(WalletRepository repository, EventStore eventStore) {
-		this(repository, eventStore, MAX_RETRIES);
+		this(repository, eventStore, MAX_RETRIES, (CurrencyCatalogService) null);
 	}
 
-	@Autowired
-	public WalletCommandHandler(WalletRepository repository, EventStore eventStore,
-			@Value("${wallet.command.max-optimistic-retries:3}") int maxOptimisticRetries) {
+	public WalletCommandHandler(WalletRepository repository, EventStore eventStore, int maxOptimisticRetries) {
+		this(repository, eventStore, maxOptimisticRetries, (CurrencyCatalogService) null);
+	}
+
+	public WalletCommandHandler(WalletRepository repository, EventStore eventStore, int maxOptimisticRetries,
+			CurrencyCatalogService currencyCatalog) {
 		this.repository = Objects.requireNonNull(repository, "repository must not be null");
 		this.eventStore = Objects.requireNonNull(eventStore, "eventStore must not be null");
 		if (maxOptimisticRetries < 0) {
@@ -70,11 +76,21 @@ public class WalletCommandHandler {
 					"wallet.command.max-optimistic-retries must be >= 0, got " + maxOptimisticRetries);
 		}
 		this.maxOptimisticRetries = maxOptimisticRetries;
+		this.currencyCatalog = currencyCatalog != null ? currencyCatalog : CurrencyCatalogService.vndOnlyDefault();
+	}
+
+	@Autowired
+	public WalletCommandHandler(WalletRepository repository, EventStore eventStore,
+			@Value("${wallet.command.max-optimistic-retries:3}") int maxOptimisticRetries,
+			ObjectProvider<CurrencyCatalogService> currencyCatalogProvider) {
+		this(repository, eventStore, maxOptimisticRetries,
+				currencyCatalogProvider != null ? currencyCatalogProvider.getIfAvailable() : null);
 	}
 
 	public UUID openWallet(UUID ownerId, Currency currency) {
 		Objects.requireNonNull(ownerId, "ownerId must not be null");
 		Objects.requireNonNull(currency, "currency must not be null");
+		currencyCatalog.requireEnabled(currency);
 		UUID walletId = Wallet.calculateWalletId(ownerId, currency);
 		Wallet wallet = Wallet.open(walletId, ownerId, currency);
 		try {
@@ -107,7 +123,7 @@ public class WalletCommandHandler {
 		Objects.requireNonNull(counterpartAccountId, "counterpartAccountId must not be null");
 		Objects.requireNonNull(counterpartType, "counterpartType must not be null");
 		DomainEvent expectedEvent = new WalletCredited(walletId, amount, transactionId, counterpartAccountId,
-				counterpartType);
+				counterpartType, Boolean.TRUE);
 		return apply(walletId, Wallet.creditEventId(transactionId, walletId), expectedEvent,
 				wallet -> wallet.creditCompensation(transactionId, amount, counterpartAccountId, counterpartType));
 	}
@@ -193,9 +209,21 @@ public class WalletCommandHandler {
 	}
 
 	private void verifySameEvent(StoredEvent stored, DomainEvent expected) {
-		if (!stored.event().equals(expected)) {
-			throw new ConflictingTransactionException(stored.correlationId(),
-					"Transaction " + stored.eventId() + " was already recorded with different parameters");
+		if (stored.event().equals(expected)) {
+			return;
 		}
+		// Backward compatibility: pre-3.1 compensation WalletCredited events stored compensation=null
+		if (stored.event() instanceof WalletCredited s && expected instanceof WalletCredited e
+				&& s.compensation() == null
+				&& Boolean.TRUE.equals(e.compensation())
+				&& Objects.equals(s.walletId(), e.walletId())
+				&& Objects.equals(s.amount(), e.amount())
+				&& Objects.equals(s.transactionId(), e.transactionId())
+				&& Objects.equals(s.counterpartAccountId(), e.counterpartAccountId())
+				&& s.counterpartAccountType() == e.counterpartAccountType()) {
+			return;
+		}
+		throw new ConflictingTransactionException(stored.correlationId(),
+				"Transaction " + stored.eventId() + " was already recorded with different parameters");
 	}
 }

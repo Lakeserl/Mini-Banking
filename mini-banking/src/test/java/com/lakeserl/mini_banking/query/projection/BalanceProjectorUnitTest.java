@@ -80,11 +80,11 @@ class BalanceProjectorUnitTest {
 				balances.put(walletId, new BalanceRow(walletId, ownerId, currency, 0L, "ACTIVE", version, updatedAt));
 				return 1;
 			}
-			if (sql.contains("SET balance = balance + ?")) {
+			if (sql.contains("SET ledger_balance = ledger_balance + ?")) {
 				long delta = (Long) args[1];
-				long version = (Long) args[2];
-				OffsetDateTime updatedAt = (OffsetDateTime) args[3];
-				UUID walletId = (UUID) args[4];
+				long version = (Long) args[4];
+				OffsetDateTime updatedAt = (OffsetDateTime) args[5];
+				UUID walletId = (UUID) args[6];
 				BalanceRow row = balances.get(walletId);
 				if (row == null) {
 					return 0;
@@ -94,11 +94,11 @@ class BalanceProjectorUnitTest {
 						Math.max(row.version(), version), updatedAt));
 				return 1;
 			}
-			if (sql.contains("SET balance = balance - ?")) {
+			if (sql.contains("SET ledger_balance = ledger_balance - ?")) {
 				long delta = (Long) args[1];
-				long version = (Long) args[2];
-				OffsetDateTime updatedAt = (OffsetDateTime) args[3];
-				UUID walletId = (UUID) args[4];
+				long version = (Long) args[4];
+				OffsetDateTime updatedAt = (OffsetDateTime) args[5];
+				UUID walletId = (UUID) args[6];
 				BalanceRow row = balances.get(walletId);
 				if (row == null || row.balance() < delta) {
 					return 0;

@@ -25,6 +25,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
 import com.lakeserl.mini_banking.deposit.domain.Deposit;
 import com.lakeserl.mini_banking.deposit.domain.DepositStatus;
+import com.lakeserl.mini_banking.ledger.application.AccountingCalendarService;
+import com.lakeserl.mini_banking.ledger.application.JournalPostingService;
+import com.lakeserl.mini_banking.ledger.domain.JournalEntryRequest;
+import com.lakeserl.mini_banking.ledger.domain.JournalLineSpec;
 import com.lakeserl.mini_banking.shared.domain.AccountType;
 import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
@@ -572,13 +576,7 @@ class LedgerInvariantPropertyTest {
 	 */
 	static final class InMemoryLedgerStore {
 
-		private static final Set<String> VALID_ACCOUNT_TYPES = Set.of("USER_WALLET", "SETTLEMENT", "CLEARING");
-		private static final Set<String> VALID_ENTRY_TYPES = Set.of("DEBIT", "CREDIT");
-
 		record ProcessedEventKey(String consumerGroup, UUID eventId) {
-		}
-
-		record EventEntryKey(UUID eventId, String entryType) {
 		}
 
 		record LedgerEntry(
@@ -593,11 +591,44 @@ class LedgerInvariantPropertyTest {
 		}
 
 		private final Set<ProcessedEventKey> processedEvents = new HashSet<>();
-		private final Set<EventEntryKey> uniqueEventEntries = new HashSet<>();
+		private final Set<UUID> postedSourceEvents = new HashSet<>();
 		private final List<LedgerEntry> entries = new ArrayList<>();
 
 		LedgerProjector createProjector() {
-			return new LedgerProjector(new InMemoryLedgerJdbcTemplate(), new TransactionTemplate(new InMemoryTxManager()));
+			InMemoryTxManager txManager = new InMemoryTxManager();
+			JdbcTemplate fakeJdbc = new InMemoryLedgerJdbcTemplate();
+			JournalPostingService fakePosting = new JournalPostingService(
+					fakeJdbc,
+					org.mockito.Mockito.mock(AccountingCalendarService.class),
+					txManager) {
+				@Override
+				public void acquireSharedRebuildLock() {
+					// In-memory property test stub without PostgreSQL advisory locks.
+				}
+
+				@Override
+				public java.util.Optional<PostedJournal> postEventJournal(JournalEntryRequest request) {
+					if (!postedSourceEvents.add(request.sourceEventId())) {
+						return java.util.Optional.empty();
+					}
+					OffsetDateTime ts = OffsetDateTime.ofInstant(request.occurredAt(), java.time.ZoneOffset.UTC);
+					for (JournalLineSpec line : request.lines()) {
+						entries.add(new LedgerEntry(
+								request.transactionId(),
+								line.subledgerAccountId(),
+								line.subledgerAccountType().name(),
+								line.entryType().name(),
+								line.amount(),
+								request.currency().name(),
+								ts,
+								request.sourceEventId()));
+					}
+					return java.util.Optional.of(new PostedJournal(
+							request.journalId(), entries.size(),
+							ts.toLocalDate(), ts.toLocalDate(), "2026-11"));
+				}
+			};
+			return new LedgerProjector(fakeJdbc, new TransactionTemplate(txManager), fakePosting);
 		}
 
 		int entryCount() {
@@ -651,36 +682,6 @@ class LedgerInvariantPropertyTest {
 					UUID eventId = (UUID) Objects.requireNonNull(args[1], "eventId");
 					return processedEvents.add(new ProcessedEventKey(consumerGroup, eventId)) ? 1 : 0;
 				}
-				if (sql.contains("INSERT INTO ledger_entries")) {
-					UUID transactionId = (UUID) Objects.requireNonNull(args[0], "transactionId");
-					String accountId = (String) Objects.requireNonNull(args[1], "accountId");
-					String accountType = (String) Objects.requireNonNull(args[2], "accountType");
-					String entryType = (String) Objects.requireNonNull(args[3], "entryType");
-					long amount = (Long) Objects.requireNonNull(args[4], "amount");
-					String currency = (String) Objects.requireNonNull(args[5], "currency");
-					OffsetDateTime occurredAt = (OffsetDateTime) Objects.requireNonNull(args[6], "occurredAt");
-					UUID eventId = (UUID) Objects.requireNonNull(args[7], "eventId");
-
-					if (!VALID_ACCOUNT_TYPES.contains(accountType)) {
-						throw new IllegalArgumentException("CHECK account_type violated: " + accountType);
-					}
-					if (!VALID_ENTRY_TYPES.contains(entryType)) {
-						throw new IllegalArgumentException("CHECK entry_type violated: " + entryType);
-					}
-					if (amount <= 0L) {
-						throw new IllegalArgumentException("CHECK amount > 0 violated: " + amount);
-					}
-					if (!"VND".equals(currency)) {
-						throw new IllegalArgumentException("Unsupported currency: " + currency);
-					}
-					if (!uniqueEventEntries.add(new EventEntryKey(eventId, entryType))) {
-						throw new IllegalStateException(
-								"uq_ledger_event_entry_type violated for (" + eventId + ", " + entryType + ")");
-					}
-					entries.add(new LedgerEntry(transactionId, accountId, accountType, entryType, amount, currency,
-							occurredAt, eventId));
-					return 1;
-				}
 				throw new UnsupportedOperationException("Unexpected SQL in InMemoryLedgerStore: " + sql);
 			}
 		}
@@ -688,13 +689,13 @@ class LedgerInvariantPropertyTest {
 		private final class InMemoryTxManager implements PlatformTransactionManager {
 
 			private Set<ProcessedEventKey> savedProcessed;
-			private Set<EventEntryKey> savedUniqueEntries;
+			private Set<UUID> savedPostedSourceEvents;
 			private int savedEntriesSize;
 
 			@Override
 			public TransactionStatus getTransaction(TransactionDefinition definition) {
 				savedProcessed = new HashSet<>(processedEvents);
-				savedUniqueEntries = new HashSet<>(uniqueEventEntries);
+				savedPostedSourceEvents = new HashSet<>(postedSourceEvents);
 				savedEntriesSize = entries.size();
 				return new SimpleTransactionStatus();
 			}
@@ -702,7 +703,7 @@ class LedgerInvariantPropertyTest {
 			@Override
 			public void commit(TransactionStatus status) {
 				savedProcessed = null;
-				savedUniqueEntries = null;
+				savedPostedSourceEvents = null;
 			}
 
 			@Override
@@ -711,9 +712,9 @@ class LedgerInvariantPropertyTest {
 					processedEvents.clear();
 					processedEvents.addAll(savedProcessed);
 				}
-				if (savedUniqueEntries != null) {
-					uniqueEventEntries.clear();
-					uniqueEventEntries.addAll(savedUniqueEntries);
+				if (savedPostedSourceEvents != null) {
+					postedSourceEvents.clear();
+					postedSourceEvents.addAll(savedPostedSourceEvents);
 				}
 				while (entries.size() > savedEntriesSize) {
 					entries.removeLast();

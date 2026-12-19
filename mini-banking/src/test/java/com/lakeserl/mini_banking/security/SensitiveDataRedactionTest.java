@@ -211,7 +211,7 @@ class SensitiveDataRedactionTest {
 
 		when(jdbc.query(anyString(), any(RowMapper.class), anyString())).thenReturn(List.of());
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), eq(transferId))).thenReturn(Boolean.FALSE);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(sourceId))).thenReturn(180_123_456L);
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(sourceId), eq("VND"))).thenReturn(180_123_456L);
 
 		assertThatThrownBy(() -> store.insertInitiated(
 				transferId, sourceId, destId, Money.vnd(30_000_000L), TransferType.STANDARD, null, 200_000_000L))

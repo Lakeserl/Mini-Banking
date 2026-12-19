@@ -1,5 +1,6 @@
 package com.lakeserl.mini_banking.shared.domain;
 
+import java.math.BigDecimal;
 import java.util.Objects;
 
 public record Money(long amount, Currency currency) implements Comparable<Money> {
@@ -12,8 +13,27 @@ public record Money(long amount, Currency currency) implements Comparable<Money>
 		return new Money(amount, Currency.VND);
 	}
 
+	public static Money ofMinor(long minorUnits, Currency currency) {
+		return new Money(minorUnits, currency);
+	}
+
+	public static Money ofMajor(BigDecimal majorAmount, Currency currency) {
+		Objects.requireNonNull(majorAmount, "majorAmount");
+		Objects.requireNonNull(currency, "currency");
+		long minorUnits = majorAmount.movePointRight(currency.minorUnitExponent()).longValueExact();
+		return new Money(minorUnits, currency);
+	}
+
 	public static Money zero(Currency currency) {
 		return new Money(0, currency);
+	}
+
+	public BigDecimal toMajorDecimal() {
+		return BigDecimal.valueOf(amount, currency.minorUnitExponent());
+	}
+
+	public Money negated() {
+		return new Money(Math.negateExact(amount), currency);
 	}
 
 	public Money plus(Money other) {

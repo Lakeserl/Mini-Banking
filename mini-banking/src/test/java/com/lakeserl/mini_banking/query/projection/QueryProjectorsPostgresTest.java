@@ -5,8 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -91,21 +89,23 @@ class QueryProjectorsPostgresTest {
 
 		balanceProjector.project(UUID.randomUUID(), new WalletOpened(walletVnd2, ownerA, Currency.VND), 1L, t1);
 		balanceProjector.project(UUID.randomUUID(), new WalletOpened(walletVnd1, ownerA, Currency.VND), 1L, t1);
-		// Seed USD directly into wallet_balances because BalanceProjector enforces VND-only events
-		// while QueryRepository.findBalancesByOwner must still order by (currency ASC, wallet_id ASC).
-		jdbc.update("""
-				INSERT INTO wallet_balances (wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at)
-				VALUES (?, ?, 'USD', 0, 'ACTIVE', 1, ?)
-				""", walletUsd, ownerA, OffsetDateTime.ofInstant(t1, ZoneOffset.UTC));
+		balanceProjector.project(UUID.randomUUID(), new WalletOpened(walletUsd, ownerA, Currency.USD), 1L, t1);
+		balanceProjector.project(UUID.randomUUID(),
+				new WalletCredited(walletUsd, Money.ofMinor(2500L, Currency.USD), UUID.randomUUID(),
+						"BANK_SETTLEMENT", AccountType.SETTLEMENT),
+				2L, t1);
 		balanceProjector.project(UUID.randomUUID(), new WalletOpened(walletB1, ownerB, Currency.VND), 1L, t1);
 
 		var ownerAWallets = queryRepository.findBalancesByOwner(ownerA);
 		assertThat(ownerAWallets).hasSize(3);
 		assertThat(ownerAWallets.get(0).walletId()).isEqualTo(walletUsd);
 		assertThat(ownerAWallets.get(0).currency()).isEqualTo("USD");
-		assertThat(ownerAWallets.get(0).balance()).isZero();
+		assertThat(ownerAWallets.get(0).balance()).isEqualTo(2500L);
+		assertThat(ownerAWallets.get(0).ledgerBalance()).isEqualTo(2500L);
+		assertThat(ownerAWallets.get(0).availableBalance()).isEqualTo(2500L);
+		assertThat(ownerAWallets.get(0).holdAmount()).isZero();
 		assertThat(ownerAWallets.get(0).status()).isEqualTo("ACTIVE");
-		assertThat(ownerAWallets.get(0).version()).isEqualTo(1L);
+		assertThat(ownerAWallets.get(0).version()).isEqualTo(2L);
 		assertThat(ownerAWallets.get(0).updatedAt()).isEqualTo(t1);
 		assertThat(ownerAWallets.get(1).walletId()).isEqualTo(walletVnd1);
 		assertThat(ownerAWallets.get(2).walletId()).isEqualTo(walletVnd2);

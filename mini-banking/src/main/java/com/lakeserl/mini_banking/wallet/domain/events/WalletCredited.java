@@ -7,5 +7,11 @@ import com.lakeserl.mini_banking.shared.domain.DomainEvent;
 import com.lakeserl.mini_banking.shared.domain.Money;
 
 public record WalletCredited(UUID walletId, Money amount, UUID transactionId,
-		String counterpartAccountId, AccountType counterpartAccountType) implements DomainEvent {
+		String counterpartAccountId, AccountType counterpartAccountType,
+		Boolean compensation) implements DomainEvent {
+
+	public WalletCredited(UUID walletId, Money amount, UUID transactionId,
+			String counterpartAccountId, AccountType counterpartAccountType) {
+		this(walletId, amount, transactionId, counterpartAccountId, counterpartAccountType, null);
+	}
 }

@@ -54,9 +54,17 @@ class WalletTest {
 	}
 
 	@Test
-	void cannotOpenWalletWithCurrencyOtherThanVnd() {
-		assertThatThrownBy(() -> Wallet.open(walletId, ownerId, Currency.USD))
-				.isInstanceOf(IllegalArgumentException.class);
+	void supportsOpeningAndOperatingMultiCurrencyWalletsWhileRejectingCurrencyMismatch() {
+		UUID usdWalletId = Wallet.calculateWalletId(ownerId, Currency.USD);
+		Wallet usdWallet = Wallet.open(usdWalletId, ownerId, Currency.USD);
+		assertThat(usdWallet.currency()).isEqualTo(Currency.USD);
+		assertThat(usdWallet.balance()).isEqualTo(Money.zero(Currency.USD));
+
+		usdWallet.credit(UUID.randomUUID(), Money.ofMinor(2500L, Currency.USD), "BANK_SETTLEMENT", AccountType.SETTLEMENT);
+		assertThat(usdWallet.balance()).isEqualTo(Money.ofMinor(2500L, Currency.USD));
+
+		assertThatThrownBy(() -> usdWallet.credit(UUID.randomUUID(), Money.vnd(100L), "BANK_SETTLEMENT", AccountType.SETTLEMENT))
+				.isInstanceOf(CurrencyMismatchException.class);
 	}
 
 	@Test
@@ -121,7 +129,8 @@ class WalletTest {
 		var compensationEvent = wallet.uncommittedEvents().get(wallet.uncommittedEvents().size() - 1);
 		assertThat(compensationEvent.eventId()).isEqualTo(Wallet.creditEventId(tx, walletId));
 		assertThat(compensationEvent.event())
-				.isEqualTo(new WalletCredited(walletId, Money.vnd(50), tx, "TRANSFER_CLEARING", AccountType.CLEARING));
+				.isEqualTo(new WalletCredited(walletId, Money.vnd(50), tx, "TRANSFER_CLEARING", AccountType.CLEARING,
+						Boolean.TRUE));
 
 		Wallet replayed = Wallet.fromHistory(wallet.uncommittedEvents().stream().map(p -> p.event()).toList());
 		assertThat(replayed.balance()).isEqualTo(Money.vnd(150));

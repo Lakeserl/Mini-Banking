@@ -203,9 +203,9 @@ class TransferTest {
 				Money.vnd(-5_000), TransferType.STANDARD, null))
 				.isInstanceOf(InvalidAmountException.class);
 
-		assertThatThrownBy(() -> Transfer.initiate(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-				new Money(10_000, Currency.USD), TransferType.STANDARD, null))
-				.isInstanceOf(IllegalArgumentException.class);
+		Transfer usdTransfer = Transfer.initiate(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+				new Money(10_000, Currency.USD), TransferType.STANDARD, null);
+		assertThat(usdTransfer.amount()).isEqualTo(new Money(10_000, Currency.USD));
 
 		assertThatThrownBy(() -> Transfer.initiate(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
 				Money.vnd(10_000), TransferType.REFUND, null))

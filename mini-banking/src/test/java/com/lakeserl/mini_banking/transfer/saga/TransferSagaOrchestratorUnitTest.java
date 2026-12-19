@@ -1089,4 +1089,33 @@ class TransferSagaOrchestratorUnitTest {
 			pool.shutdownNow();
 		}
 	}
+
+	@Test
+	void idempotentRetryOfExistingTransferSucceedsEvenAfterCurrencyIsDisabled() {
+		UUID sourceId = openFundedWallet(500_000L);
+		UUID destId = openFundedWallet(0L);
+		UUID transferId = UUID.randomUUID();
+
+		Transfer completed = orchestrator.transfer(transferId, sourceId, destId, Money.vnd(100_000L));
+		assertThat(completed.status()).isEqualTo(TransferStatus.COMPLETED);
+
+		com.lakeserl.mini_banking.ledger.application.CurrencyCatalogService disabledCatalog =
+				mock(com.lakeserl.mini_banking.ledger.application.CurrencyCatalogService.class);
+		org.mockito.Mockito.doThrow(new com.lakeserl.mini_banking.shared.domain.CurrencyNotEnabledException(Currency.VND))
+				.when(disabledCatalog).requireEnabled(Currency.VND);
+		@SuppressWarnings("unchecked")
+		org.springframework.beans.factory.ObjectProvider<com.lakeserl.mini_banking.ledger.application.CurrencyCatalogService> catalogProvider =
+				mock(org.springframework.beans.factory.ObjectProvider.class);
+		org.mockito.Mockito.when(catalogProvider.getIfAvailable()).thenReturn(disabledCatalog);
+
+		TransferSagaOrchestrator postDisableOrch = new TransferSagaOrchestrator(transferRepository, sagaStateStore,
+				walletRepository, walletHandler, eventStore, txTemplate, 2, 0L, 0L, 60L, null, catalogProvider);
+
+		Transfer retried = postDisableOrch.transfer(transferId, sourceId, destId, Money.vnd(100_000L));
+		assertThat(retried.status()).isEqualTo(TransferStatus.COMPLETED);
+
+		// A brand-new transfer in the disabled currency is still rejected.
+		assertThatThrownBy(() -> postDisableOrch.transfer(UUID.randomUUID(), sourceId, destId, Money.vnd(10_000L)))
+				.isInstanceOf(com.lakeserl.mini_banking.shared.domain.CurrencyNotEnabledException.class);
+	}
 }

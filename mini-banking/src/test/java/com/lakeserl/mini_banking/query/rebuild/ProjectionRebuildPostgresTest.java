@@ -32,6 +32,13 @@ import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositConfirmed;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositFailed;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositRequested;
+import com.lakeserl.mini_banking.ledger.application.ChartOfAccounts;
+import com.lakeserl.mini_banking.ledger.application.JournalPostingService;
+import com.lakeserl.mini_banking.ledger.application.ReversalService;
+import com.lakeserl.mini_banking.ledger.domain.EntryCategory;
+import com.lakeserl.mini_banking.ledger.domain.EntryType;
+import com.lakeserl.mini_banking.ledger.domain.JournalEntryRequest;
+import com.lakeserl.mini_banking.ledger.domain.JournalLineSpec;
 import com.lakeserl.mini_banking.ledger.projection.LedgerProjector;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.query.api.QueryRepository;
@@ -95,11 +102,22 @@ class ProjectionRebuildPostgresTest {
 	LedgerQueryRepository ledgerQueryRepository;
 
 	@Autowired
+	JournalPostingService journalPostingService;
+
+	@Autowired
+	ReversalService reversalService;
+
+	@Autowired
 	EventSerializer serializer;
 
 	@BeforeEach
 	void clean() {
-		jdbc.update("TRUNCATE TABLE ledger_entries, wallet_balances, transaction_history, daily_reports, processed_events, transfer_saga_state RESTART IDENTITY");
+		jdbc.update("DELETE FROM wallet_balances");
+		jdbc.update("DELETE FROM transaction_history");
+		jdbc.update("DELETE FROM daily_reports");
+		jdbc.update("DELETE FROM transfer_saga_state");
+		jdbc.update("DELETE FROM processed_events WHERE consumer_group IN (?, ?)",
+				balanceProjector.consumerGroup(), txHistoryProjector.consumerGroup());
 	}
 
 	@Test
@@ -169,7 +187,7 @@ class ProjectionRebuildPostgresTest {
 		rebuildService.rebuildAll();
 
 		long balanceBefore = queryRepository.findBalance(walletId).orElseThrow().balance();
-		long ledgerCountBefore = jdbc.queryForObject("SELECT COUNT(*) FROM ledger_entries", Long.class);
+		long ledgerCountBefore = jdbc.queryForObject("SELECT COUNT(*) FROM journal_lines", Long.class);
 		long txHistoryCountBefore = jdbc.queryForObject("SELECT COUNT(*) FROM transaction_history", Long.class);
 		long dailyReportCountBefore = jdbc.queryForObject("SELECT COUNT(*) FROM daily_reports", Long.class);
 		long processedCountBefore = jdbc.queryForObject("SELECT COUNT(*) FROM processed_events", Long.class);
@@ -191,14 +209,14 @@ class ProjectionRebuildPostgresTest {
 		};
 
 		ProjectionRebuildService failingService = new ProjectionRebuildService(eventStore, jdbc, tx, ledgerProjector,
-				failingProjector, txHistoryProjector, listenerRegistryProvider, clock, 1);
+				journalPostingService, failingProjector, txHistoryProjector, listenerRegistryProvider, clock, 1);
 
 		assertThatThrownBy(failingService::rebuildAll)
 				.isInstanceOf(IllegalStateException.class)
 				.hasMessage("mid-replay boom");
 
 		assertThat(queryRepository.findBalance(walletId).orElseThrow().balance()).isEqualTo(balanceBefore);
-		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ledger_entries", Long.class)).isEqualTo(ledgerCountBefore);
+		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM journal_lines", Long.class)).isEqualTo(ledgerCountBefore);
 		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM transaction_history", Long.class))
 				.isEqualTo(txHistoryCountBefore);
 		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM daily_reports", Long.class))
@@ -283,7 +301,7 @@ class ProjectionRebuildPostgresTest {
 		};
 
 		ProjectionRebuildService customService = new ProjectionRebuildService(eventStore, jdbc, tx, ledgerProjector,
-				spyProjector, txHistoryProjector, listenerRegistryProvider, clock, 1);
+				journalPostingService, spyProjector, txHistoryProjector, listenerRegistryProvider, clock, 1);
 
 		customService.rebuildAll();
 
@@ -299,7 +317,7 @@ class ProjectionRebuildPostgresTest {
 		assertThat(postConfProcessed).isZero();
 
 		long balanceAfterRebuild = queryRepository.findBalance(walletId).orElseThrow().balance();
-		long ledgerCountAfterRebuild = jdbc.queryForObject("SELECT COUNT(*) FROM ledger_entries", Long.class);
+		long ledgerCountAfterRebuild = jdbc.queryForObject("SELECT COUNT(*) FROM journal_lines", Long.class);
 		LocalDate reportDate = depositConfirmedEvent.storedEvent().occurredAt()
 				.atZone(TransactionHistoryProjector.REPORT_ZONE).toLocalDate();
 		QueryRepository.DailyReportRow reportAfterRebuild = queryRepository
@@ -327,7 +345,7 @@ class ProjectionRebuildPostgresTest {
 		assertThat(balanceRedelivered).isFalse();
 		assertThat(txHistoryRedelivered).isFalse();
 		assertThat(queryRepository.findBalance(walletId).orElseThrow().balance()).isEqualTo(balanceAfterRebuild);
-		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ledger_entries", Long.class))
+		assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM journal_lines", Long.class))
 				.isEqualTo(ledgerCountAfterRebuild);
 		QueryRepository.DailyReportRow reportAfterRedeliver = queryRepository
 				.findDailyReports(reportDate, reportDate).stream()
@@ -336,5 +354,30 @@ class ProjectionRebuildPostgresTest {
 				.orElseThrow();
 		assertThat(reportAfterRedeliver.totalDeposit()).isEqualTo(reportAfterRebuild.totalDeposit());
 		assertThat(reportAfterRedeliver.transactionCount()).isEqualTo(reportAfterRebuild.transactionCount());
+	}
+
+	@Test
+	void rebuildPreservesManualAdjustmentAndReversalJournalsAndRecomputesDailyBalances() {
+		Instant ts = Instant.parse("2026-10-10T04:00:00Z");
+		UUID adjJournalId = UUID.randomUUID();
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				adjJournalId, UUID.randomUUID(), null, null,
+				EntryCategory.ADJUSTMENT, Currency.VND, ts, null,
+				"Manual GL adjustment", "OPS_ADMIN", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, com.lakeserl.mini_banking.shared.domain.AccountType.SUSPENSE, "SUSP", EntryType.DEBIT, 15_000L),
+						new JournalLineSpec(ChartOfAccounts.FEE_INCOME, com.lakeserl.mini_banking.shared.domain.AccountType.FEE_INCOME, "FEE", EntryType.CREDIT, 15_000L))));
+		var rev = reversalService.reverseJournal(adjJournalId, UUID.randomUUID(), "cleanup", "OPS_ADMIN", ts.plusSeconds(60));
+
+		// Corrupt gl_daily_balances slightly to verify rebuild recomputes it cleanly
+		jdbc.update("DELETE FROM gl_daily_balances");
+
+		rebuildService.rebuildAll();
+
+		Integer preserved = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM journal_entries WHERE journal_id IN (?, ?)",
+				Integer.class, adjJournalId, rev.journalId());
+		assertThat(preserved).isEqualTo(2);
+		assertThat(ledgerQueryRepository.findGlDailyBalanceMismatches()).isEmpty();
 	}
 }

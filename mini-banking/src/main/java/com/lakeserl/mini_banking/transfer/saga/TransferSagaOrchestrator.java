@@ -1,6 +1,7 @@
 package com.lakeserl.mini_banking.transfer.saga;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -11,13 +12,16 @@ import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import com.lakeserl.mini_banking.ledger.application.CurrencyCatalogService;
 import com.lakeserl.mini_banking.shared.domain.AccountType;
 import com.lakeserl.mini_banking.shared.domain.Currency;
+import com.lakeserl.mini_banking.shared.domain.CurrencyNotEnabledException;
 import com.lakeserl.mini_banking.shared.domain.Money;
 import com.lakeserl.mini_banking.shared.eventsourcing.DuplicateEventException;
 import com.lakeserl.mini_banking.shared.eventsourcing.EventStore;
@@ -61,6 +65,8 @@ public class TransferSagaOrchestrator {
 	public static final String TRANSFER_CLEARING_ACCOUNT = "TRANSFER_CLEARING";
 	public static final long MAX_SINGLE_TRANSFER_VND = 50_000_000L;
 	public static final long MAX_DAILY_OUTGOING_VND = 200_000_000L;
+	public static final Map<Currency, Long> DEFAULT_MAX_SINGLE_TRANSFER = Map.of(Currency.VND, MAX_SINGLE_TRANSFER_VND);
+	public static final Map<Currency, Long> DEFAULT_MAX_DAILY_OUTGOING = Map.of(Currency.VND, MAX_DAILY_OUTGOING_VND);
 	public static final int DEFAULT_MAX_CONTENTION_RETRIES = 12;
 	public static final long DEFAULT_CONTENTION_BACKOFF_MIN_MS = 5L;
 	public static final long DEFAULT_CONTENTION_BACKOFF_MAX_MS = 25L;
@@ -81,6 +87,9 @@ public class TransferSagaOrchestrator {
 	private final Duration leaseDuration;
 	private final ReentrantLock[] transferLocks;
 	private final io.micrometer.core.instrument.MeterRegistry meterRegistry;
+	private final CurrencyCatalogService currencyCatalog;
+	private final Map<Currency, Long> maxSingleByCurrency;
+	private final Map<Currency, Long> maxDailyByCurrency;
 
 	public TransferSagaOrchestrator(TransferRepository transferRepository,
 			TransferSagaStateStore sagaStateStore,
@@ -90,7 +99,7 @@ public class TransferSagaOrchestrator {
 			TransactionTemplate tx) {
 		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
 				DEFAULT_MAX_CONTENTION_RETRIES, DEFAULT_CONTENTION_BACKOFF_MIN_MS, DEFAULT_CONTENTION_BACKOFF_MAX_MS,
-				DEFAULT_LEASE_SECONDS, null);
+				DEFAULT_LEASE_SECONDS, null, null);
 	}
 
 	public TransferSagaOrchestrator(TransferRepository transferRepository,
@@ -103,7 +112,7 @@ public class TransferSagaOrchestrator {
 			long backoffMinMs,
 			long backoffMaxMs) {
 		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
-				maxContentionRetries, backoffMinMs, backoffMaxMs, DEFAULT_LEASE_SECONDS, null);
+				maxContentionRetries, backoffMinMs, backoffMaxMs, DEFAULT_LEASE_SECONDS, null, null);
 	}
 
 	public TransferSagaOrchestrator(TransferRepository transferRepository,
@@ -117,7 +126,22 @@ public class TransferSagaOrchestrator {
 			long backoffMaxMs,
 			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
 		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
-				maxContentionRetries, backoffMinMs, backoffMaxMs, DEFAULT_LEASE_SECONDS, meterRegistryProvider);
+				maxContentionRetries, backoffMinMs, backoffMaxMs, DEFAULT_LEASE_SECONDS, meterRegistryProvider, null);
+	}
+
+	public TransferSagaOrchestrator(TransferRepository transferRepository,
+			TransferSagaStateStore sagaStateStore,
+			WalletRepository walletRepository,
+			WalletCommandHandler walletCommandHandler,
+			EventStore eventStore,
+			TransactionTemplate tx,
+			int maxContentionRetries,
+			long backoffMinMs,
+			long backoffMaxMs,
+			long leaseSeconds,
+			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
+		this(transferRepository, sagaStateStore, walletRepository, walletCommandHandler, eventStore, tx,
+				maxContentionRetries, backoffMinMs, backoffMaxMs, leaseSeconds, meterRegistryProvider, null);
 	}
 
 	@Autowired
@@ -131,7 +155,8 @@ public class TransferSagaOrchestrator {
 			@Value("${transfer.orchestrator.contention-backoff-min-ms:5}") long backoffMinMs,
 			@Value("${transfer.orchestrator.contention-backoff-max-ms:25}") long backoffMaxMs,
 			@Value("${transfer.orchestrator.lease-seconds:60}") long leaseSeconds,
-			org.springframework.beans.factory.ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider) {
+			ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterRegistryProvider,
+			ObjectProvider<CurrencyCatalogService> currencyCatalogProvider) {
 		this.transferRepository = Objects.requireNonNull(transferRepository, "transferRepository must not be null");
 		this.sagaStateStore = Objects.requireNonNull(sagaStateStore, "sagaStateStore must not be null");
 		this.walletRepository = Objects.requireNonNull(walletRepository, "walletRepository must not be null");
@@ -163,6 +188,10 @@ public class TransferSagaOrchestrator {
 		this.meterRegistry = meterRegistryProvider != null
 				? meterRegistryProvider.getIfAvailable(io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
 				: new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+		CurrencyCatalogService catalog = currencyCatalogProvider != null ? currencyCatalogProvider.getIfAvailable() : null;
+		this.currencyCatalog = catalog != null ? catalog : CurrencyCatalogService.vndOnlyDefault();
+		this.maxSingleByCurrency = DEFAULT_MAX_SINGLE_TRANSFER;
+		this.maxDailyByCurrency = DEFAULT_MAX_DAILY_OUTGOING;
 		this.transferLocks = new ReentrantLock[LOCK_STRIPES];
 		for (int i = 0; i < LOCK_STRIPES; i++) {
 			this.transferLocks[i] = new ReentrantLock();
@@ -188,16 +217,8 @@ public class TransferSagaOrchestrator {
 			throw new TransferPolicyViolationException(
 					"Source and destination wallets must be different: " + sourceWalletId);
 		}
-		if (amount.currency() != Currency.VND) {
-			throw new IllegalArgumentException("Unsupported transfer currency: " + amount.currency());
-		}
 		if (!amount.isPositive()) {
 			throw new InvalidAmountException("Transfer amount must be positive but was " + amount.amount());
-		}
-		if (amount.amount() > MAX_SINGLE_TRANSFER_VND) {
-			throw new TransferPolicyViolationException(
-					"Single transfer amount " + amount.amount() + " exceeds maximum " + MAX_SINGLE_TRANSFER_VND
-							+ " VND");
 		}
 
 		Optional<Transfer> existingOpt = transferRepository.load(transferId);
@@ -210,12 +231,24 @@ public class TransferSagaOrchestrator {
 			return advance(existing, 0, Integer.MAX_VALUE);
 		}
 
+		currencyCatalog.requireEnabled(amount.currency());
+		Long maxSingle = maxSingleByCurrency.get(amount.currency());
+		Long maxDaily = maxDailyByCurrency.get(amount.currency());
+		if (maxSingle == null || maxDaily == null) {
+			throw new CurrencyNotEnabledException(amount.currency());
+		}
+		if (amount.amount() > maxSingle) {
+			throw new TransferPolicyViolationException(
+					"Single transfer amount " + amount.amount() + " exceeds maximum " + maxSingle
+							+ " " + amount.currency());
+		}
+
 		requireActiveWallet(sourceWalletId);
 		requireActiveWallet(destinationWalletId);
 
 		Transfer transfer = Objects.requireNonNull(tx.execute(status -> {
 			boolean inserted = sagaStateStore.insertInitiated(transferId, sourceWalletId, destinationWalletId, amount,
-					TransferType.STANDARD, null, MAX_DAILY_OUTGOING_VND);
+					TransferType.STANDARD, null, maxDaily);
 			if (!inserted) {
 				Transfer existing = transferRepository.load(transferId)
 						.orElseThrow(() -> new TransferNotFoundException(transferId));

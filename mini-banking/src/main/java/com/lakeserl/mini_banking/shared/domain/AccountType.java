@@ -4,5 +4,9 @@ package com.lakeserl.mini_banking.shared.domain;
 public enum AccountType {
 	USER_WALLET,
 	SETTLEMENT,
-	CLEARING
+	CLEARING,
+	FEE_INCOME,
+	INTEREST_EXPENSE,
+	SUSPENSE,
+	RETAINED_EARNINGS
 }

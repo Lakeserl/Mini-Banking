@@ -21,6 +21,12 @@ import org.springframework.transaction.PlatformTransactionManager;
 
 import com.lakeserl.mini_banking.PostgresDataTest;
 import com.lakeserl.mini_banking.deposit.command.DepositCommandHandler;
+import com.lakeserl.mini_banking.ledger.application.ChartOfAccounts;
+import com.lakeserl.mini_banking.ledger.application.JournalPostingService;
+import com.lakeserl.mini_banking.ledger.domain.EntryCategory;
+import com.lakeserl.mini_banking.ledger.domain.EntryType;
+import com.lakeserl.mini_banking.ledger.domain.JournalEntryRequest;
+import com.lakeserl.mini_banking.ledger.domain.JournalLineSpec;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.mockbank.InMemoryMockBankGateway;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.BankStatementEntry;
@@ -29,6 +35,7 @@ import com.lakeserl.mini_banking.mockbank.MockBankGateway.VerificationStatus;
 import com.lakeserl.mini_banking.query.api.QueryRepository;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService;
 import com.lakeserl.mini_banking.reconciliation.ReconciliationIssueRepository.ReconciliationIssue;
+import com.lakeserl.mini_banking.shared.domain.AccountType;
 import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.Money;
 import com.lakeserl.mini_banking.transfer.infrastructure.TransferSagaStateStore;
@@ -79,6 +86,9 @@ class ReconciliationPostgresTest {
 	LedgerQueryRepository ledgerQuery;
 
 	@Autowired
+	JournalPostingService journalPostingService;
+
+	@Autowired
 	TransferSagaStateStore sagaStateStore;
 
 	@Autowired
@@ -111,8 +121,13 @@ class ReconciliationPostgresTest {
 				.noneMatch(i -> i.dedupeKey().equals("BALANCE_MISMATCH:" + walletId));
 
 		// Tamper wallet_balances directly to simulate corrupted projection without touching events
-		jdbc.update("UPDATE wallet_balances SET balance = balance - 1000 WHERE wallet_id = ?", walletId);
-		assertThat(internalReconciliation.run().issuesOpened()).isEqualTo(1);
+		jdbc.update("""
+				UPDATE wallet_balances
+				SET balance = balance - 1000, ledger_balance = ledger_balance - 1000, available_balance = available_balance - 1000
+				WHERE wallet_id = ?
+				""", walletId);
+		assertThat(internalReconciliation.run().issuesOpened()).isGreaterThanOrEqualTo(1);
+		assertThat(findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletId)).hasSize(1);
 		// Second run must be idempotent (no duplicate OPEN issue)
 		assertThat(internalReconciliation.run().issuesOpened()).isZero();
 
@@ -135,6 +150,8 @@ class ReconciliationPostgresTest {
 				"Investigated and rebuilt projection", Instant.now());
 		assertThat(resolved.status()).isEqualTo(ReconciliationIssueStatus.RESOLVED);
 		assertThat(resolved.resolvedBy()).isEqualTo("admin-uuid");
+
+		rebuildService.rebuildAll();
 	}
 
 	@Test
@@ -221,16 +238,17 @@ class ReconciliationPostgresTest {
 	@Test
 	void autoResolvedClearingIssueReopensOnFlapWithIdenticalDetailsWhileHumanResolvedStaysSuppressed() {
 		UUID flappingTx = UUID.randomUUID();
-		String dedupeKey = "CLEARING_NON_ZERO:TX:" + flappingTx;
-		OffsetDateTime staleTs = OffsetDateTime.ofInstant(Instant.now().minusSeconds(600), ZoneOffset.UTC);
+		String dedupeKey = "CLEARING_NON_ZERO:TX:" + flappingTx + ":VND";
+		Instant staleTs = Instant.now().minusSeconds(600);
 
-		// 1. Insert stale unmatched TRANSFER_CLEARING credit (50,000) -> opens issue #1
-		UUID ev1 = UUID.randomUUID();
-		jdbc.update("""
-				INSERT INTO ledger_entries (event_id, transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at)
-				VALUES (?, ?, 'TRANSFER_CLEARING', 'CLEARING', 'CREDIT', 50000, 'VND', ?),
-				       (?, ?, ?, 'USER_WALLET', 'DEBIT', 50000, 'VND', ?)
-				""", ev1, flappingTx, staleTs, ev1, flappingTx, UUID.randomUUID().toString(), staleTs);
+		// 1. Post stale unmatched TRANSFER_CLEARING credit (50,000) -> opens issue #1
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				UUID.randomUUID(), flappingTx, null, null,
+				EntryCategory.ADJUSTMENT, Currency.VND, staleTs, null,
+				"synthetic clearing credit #1", "TEST", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, AccountType.SUSPENSE, "SUSP", EntryType.DEBIT, 50_000L),
+						new JournalLineSpec(ChartOfAccounts.TRANSFER_CLEARING, AccountType.CLEARING, "TRANSFER_CLEARING", EntryType.CREDIT, 50_000L))));
 
 		internalReconciliation.run();
 		List<ReconciliationIssue> firstOpen = findIssuesByDedupeKey(dedupeKey);
@@ -238,12 +256,13 @@ class ReconciliationPostgresTest {
 		assertThat(firstOpen.getFirst().status()).isEqualTo(ReconciliationIssueStatus.OPEN);
 
 		// 2. Balance the clearing entry -> next run auto-resolves as SYSTEM_RECONCILIATION
-		UUID ev2 = UUID.randomUUID();
-		jdbc.update("""
-				INSERT INTO ledger_entries (event_id, transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at)
-				VALUES (?, ?, 'TRANSFER_CLEARING', 'CLEARING', 'DEBIT', 50000, 'VND', ?),
-				       (?, ?, ?, 'USER_WALLET', 'CREDIT', 50000, 'VND', ?)
-				""", ev2, flappingTx, staleTs, ev2, flappingTx, UUID.randomUUID().toString(), staleTs);
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				UUID.randomUUID(), flappingTx, null, null,
+				EntryCategory.ADJUSTMENT, Currency.VND, staleTs, null,
+				"synthetic clearing debit #1", "TEST", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.TRANSFER_CLEARING, AccountType.CLEARING, "TRANSFER_CLEARING", EntryType.DEBIT, 50_000L),
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, AccountType.SUSPENSE, "SUSP", EntryType.CREDIT, 50_000L))));
 
 		internalReconciliation.run();
 		List<ReconciliationIssue> afterAutoResolve = findIssuesByDedupeKey(dedupeKey);
@@ -252,12 +271,13 @@ class ReconciliationPostgresTest {
 		assertThat(afterAutoResolve.getFirst().resolvedBy()).isEqualTo(BankReconciliationService.AUTO_RESOLVED_BY);
 
 		// 3. Flap: imbalance recurs with IDENTICAL details (net = 50,000, expected = 0) -> MUST reopen!
-		UUID ev3 = UUID.randomUUID();
-		jdbc.update("""
-				INSERT INTO ledger_entries (event_id, transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at)
-				VALUES (?, ?, 'TRANSFER_CLEARING', 'CLEARING', 'CREDIT', 50000, 'VND', ?),
-				       (?, ?, ?, 'USER_WALLET', 'DEBIT', 50000, 'VND', ?)
-				""", ev3, flappingTx, staleTs, ev3, flappingTx, UUID.randomUUID().toString(), staleTs);
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				UUID.randomUUID(), flappingTx, null, null,
+				EntryCategory.ADJUSTMENT, Currency.VND, staleTs, null,
+				"synthetic clearing credit #2", "TEST", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, AccountType.SUSPENSE, "SUSP", EntryType.DEBIT, 50_000L),
+						new JournalLineSpec(ChartOfAccounts.TRANSFER_CLEARING, AccountType.CLEARING, "TRANSFER_CLEARING", EntryType.CREDIT, 50_000L))));
 
 		internalReconciliation.run();
 		List<ReconciliationIssue> afterFlap = findIssuesByDedupeKey(dedupeKey);
@@ -270,8 +290,14 @@ class ReconciliationPostgresTest {
 		assertThat(findIssuesByDedupeKey(dedupeKey)).hasSize(2);
 		assertThat(findIssuesByDedupeKey(dedupeKey).getLast().status()).isEqualTo(ReconciliationIssueStatus.RESOLVED);
 
-		// Cleanup synthetic entries so shared container remains balanced
-		jdbc.update("DELETE FROM ledger_entries WHERE transaction_id = ?", flappingTx);
+		// 5. Balance clearing via append-only compensating journal so shared container stays clean
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				UUID.randomUUID(), flappingTx, null, null,
+				EntryCategory.ADJUSTMENT, Currency.VND, staleTs, null,
+				"synthetic clearing cleanup", "TEST", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.TRANSFER_CLEARING, AccountType.CLEARING, "TRANSFER_CLEARING", EntryType.DEBIT, 50_000L),
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, AccountType.SUSPENSE, "SUSP", EntryType.CREDIT, 50_000L))));
 	}
 
 	@Test
@@ -289,9 +315,9 @@ class ReconciliationPostgresTest {
 		InternalReconciliationService cooldownAware = new InternalReconciliationService(
 				ledgerQuery, sagaStateStore, queryRepository, walletRepository, issueRepository, clock,
 				false, 500, 300L, 300L, 300L, 5000, 60_000L, rebuildServiceProvider, txManagerProvider);
-		jdbc.update("UPDATE wallet_balances SET balance = balance - 1000 WHERE wallet_id = ?", walletDrift);
+		jdbc.update("UPDATE wallet_balances SET balance = balance - 1000, ledger_balance = ledger_balance - 1000, available_balance = available_balance - 1000 WHERE wallet_id = ?", walletDrift);
 		assertThat(cooldownAware.run().issuesOpened()).isZero();
-		jdbc.update("UPDATE wallet_balances SET balance = balance + 1000 WHERE wallet_id = ?", walletDrift);
+		jdbc.update("UPDATE wallet_balances SET balance = balance + 1000, ledger_balance = ledger_balance + 1000, available_balance = available_balance + 1000 WHERE wallet_id = ?", walletDrift);
 
 		// 2. Induce all 5 mismatch types on real PostgreSQL 16 (events table is append-only, so advance clock past 300s grace):
 		OffsetDateTime staleTs = OffsetDateTime.ofInstant(Instant.now().minusSeconds(600), ZoneOffset.UTC);
@@ -302,11 +328,11 @@ class ReconciliationPostgresTest {
 		// c) PROJECTION_VERSION_AHEAD (immediate, no grace)
 		jdbc.update("UPDATE wallet_balances SET aggregate_version = 99 WHERE wallet_id = ?", walletAhead);
 		// d) PROJECTION_DRIFT (balance + status, immediate)
-		jdbc.update("UPDATE wallet_balances SET balance = 250000, status = 'LOCKED' WHERE wallet_id = ?", walletDrift);
+		jdbc.update("UPDATE wallet_balances SET balance = 250000, ledger_balance = 250000, available_balance = 250000, status = 'LOCKED' WHERE wallet_id = ?", walletDrift);
 		// e) MISSING_IN_EVENT_STORE orphan row (immediate)
 		jdbc.update("""
-				INSERT INTO wallet_balances (wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at)
-				VALUES (?, ?, 'VND', 10000, 'ACTIVE', 1, ?)
+				INSERT INTO wallet_balances (wallet_id, owner_id, currency, balance, ledger_balance, hold_amount, available_balance, status, aggregate_version, updated_at)
+				VALUES (?, ?, 'VND', 10000, 10000, 0, 10000, 'ACTIVE', 1, ?)
 				""", orphanWallet, UUID.randomUUID(), staleTs);
 
 		// At current time (within 300s grace): immediate anomalies open, fresh lag/missing stay quiet
@@ -337,7 +363,7 @@ class ReconciliationPostgresTest {
 						.contains("\"firstUnprojectedVersion\": 2"));
 
 		// 3. Fix walletDrift -> next run auto-resolves as SYSTEM_RECONCILIATION (also writes AFTER read-only TX closes)
-		jdbc.update("UPDATE wallet_balances SET balance = 300000, status = 'ACTIVE' WHERE wallet_id = ?", walletDrift);
+		jdbc.update("UPDATE wallet_balances SET balance = 300000, ledger_balance = 300000, available_balance = 300000, status = 'ACTIVE' WHERE wallet_id = ?", walletDrift);
 		internalReconciliation.run();
 		List<ReconciliationIssue> afterAutoResolve = findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletDrift);
 		assertThat(afterAutoResolve).hasSize(1);
@@ -345,7 +371,7 @@ class ReconciliationPostgresTest {
 		assertThat(afterAutoResolve.getFirst().resolvedBy()).isEqualTo(BankReconciliationService.AUTO_RESOLVED_BY);
 
 		// 4. Flap: re-corrupt walletDrift with IDENTICAL details -> MUST reopen a 2nd OPEN issue!
-		jdbc.update("UPDATE wallet_balances SET balance = 250000, status = 'LOCKED' WHERE wallet_id = ?", walletDrift);
+		jdbc.update("UPDATE wallet_balances SET balance = 250000, ledger_balance = 250000, available_balance = 250000, status = 'LOCKED' WHERE wallet_id = ?", walletDrift);
 		internalReconciliation.run();
 		List<ReconciliationIssue> afterFlap = findIssuesByDedupeKey("BALANCE_MISMATCH:" + walletDrift);
 		assertThat(afterFlap).hasSize(2);
@@ -354,6 +380,100 @@ class ReconciliationPostgresTest {
 		// Cleanup synthetic corruptions so shared container stays consistent
 		jdbc.update("DELETE FROM wallet_balances WHERE wallet_id = ?", orphanWallet);
 		rebuildService.rebuildAll();
+	}
+
+	@Test
+	void detectsGlControl2010MismatchAndGlDailyBalancesDriftAndAutoResolvesAfterRebuild() {
+		UUID walletId = walletCommands.openWallet(UUID.randomUUID(), Currency.VND);
+		depositCommands.deposit(UUID.randomUUID(), walletId, Money.vnd(400_000), "RECON-GL-" + UUID.randomUUID());
+		rebuildService.rebuildAll();
+
+		// 1. Corrupt wallet_balances.ledger_balance AND gl_daily_balances
+		jdbc.update("""
+				UPDATE wallet_balances
+				SET balance = balance - 5000, ledger_balance = ledger_balance - 5000, available_balance = available_balance - 5000
+				WHERE wallet_id = ?
+				""", walletId);
+		jdbc.update("DELETE FROM gl_daily_balances");
+
+		internalReconciliation.run();
+		assertThat(findIssuesByDedupeKey("CONTROL_PARITY:VND"))
+				.isNotEmpty()
+				.last()
+				.satisfies(i -> {
+					assertThat(i.status()).isEqualTo(ReconciliationIssueStatus.OPEN);
+					assertThat(i.detailsJson()).contains("CONTROL_2010_SUBLEDGER_MISMATCH");
+				});
+		Integer dailyIssues = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM reconciliation_issues WHERE dedupe_key LIKE 'GL_DAILY_PARITY:%' AND status = 'OPEN'",
+				Integer.class);
+		assertThat(dailyIssues).isGreaterThan(0);
+
+		// 2. Rebuild fixes both wallet_balances and gl_daily_balances -> next run auto-resolves!
+		rebuildService.rebuildAll();
+		internalReconciliation.run();
+		assertThat(findIssuesByDedupeKey("CONTROL_PARITY:VND")).last()
+				.satisfies(i -> assertThat(i.status()).isEqualTo(ReconciliationIssueStatus.RESOLVED));
+		Integer openDailyAfter = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM reconciliation_issues WHERE dedupe_key LIKE 'GL_DAILY_PARITY:%' AND status = 'OPEN'",
+				Integer.class);
+		assertThat(openDailyAfter).isZero();
+	}
+
+	@Test
+	void detectsDirectGl2020NullSubledgerUsdClearingAndDailyLineCountMismatch() {
+		UUID usdTx = UUID.randomUUID();
+		String usdDedupeKey = "CLEARING_NON_ZERO:TX:" + usdTx + ":USD";
+		Instant staleTs = Instant.now().minusSeconds(600);
+
+		// 1. Direct GL 2020 credit in USD with NULL subledger_account_id -> MUST be detected (H-1)
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				UUID.randomUUID(), usdTx, null, null,
+				EntryCategory.ADJUSTMENT, Currency.USD, staleTs, null,
+				"direct 2020 USD clearing credit", "TEST", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, AccountType.SUSPENSE, null, EntryType.DEBIT, 2_500L),
+						new JournalLineSpec(ChartOfAccounts.TRANSFER_CLEARING, AccountType.CLEARING, null, EntryType.CREDIT, 2_500L))));
+
+		// 2. Corrupt ONLY line_count on a gl_daily_balances row without changing debit/credit turnover (M-4)
+		jdbc.update("""
+				UPDATE gl_daily_balances
+				SET line_count = line_count + 1
+				WHERE gl_account_code = ? AND currency = 'USD'
+				""", ChartOfAccounts.TRANSFER_CLEARING);
+
+		internalReconciliation.run();
+
+		assertThat(findIssuesByDedupeKey(usdDedupeKey))
+				.singleElement()
+				.satisfies(i -> {
+					assertThat(i.status()).isEqualTo(ReconciliationIssueStatus.OPEN);
+					assertThat(i.detailsJson()).contains("\"currency\": \"USD\"");
+				});
+		List<String> dailyCountDetails = jdbc.queryForList(
+				"SELECT details::text FROM reconciliation_issues WHERE dedupe_key LIKE 'GL_DAILY_PARITY:2020:USD:%' AND status = 'OPEN'",
+				String.class);
+		assertThat(dailyCountDetails)
+				.isNotEmpty()
+				.anySatisfy(details -> assertThat(details).contains("\"linesCount\"").contains("\"dailyCount\""));
+
+		// 3. Balance USD 2020 clearing and rebuild gl_daily_balances -> both auto-resolve cleanly
+		journalPostingService.postDirectJournal(new JournalEntryRequest(
+				UUID.randomUUID(), usdTx, null, null,
+				EntryCategory.ADJUSTMENT, Currency.USD, staleTs, null,
+				"direct 2020 USD clearing cleanup", "TEST", null, null,
+				List.of(
+						new JournalLineSpec(ChartOfAccounts.TRANSFER_CLEARING, AccountType.CLEARING, null, EntryType.DEBIT, 2_500L),
+						new JournalLineSpec(ChartOfAccounts.SUSPENSE, AccountType.SUSPENSE, null, EntryType.CREDIT, 2_500L))));
+		rebuildService.rebuildAll();
+		internalReconciliation.run();
+
+		assertThat(findIssuesByDedupeKey(usdDedupeKey)).last()
+				.satisfies(i -> assertThat(i.status()).isEqualTo(ReconciliationIssueStatus.RESOLVED));
+		Integer openUsdDaily = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM reconciliation_issues WHERE dedupe_key LIKE 'GL_DAILY_PARITY:2020:USD:%' AND status = 'OPEN'",
+				Integer.class);
+		assertThat(openUsdDaily).isZero();
 	}
 
 	@Test

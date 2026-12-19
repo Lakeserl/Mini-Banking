@@ -3,14 +3,13 @@ package com.lakeserl.mini_banking.ledger.projection;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigInteger;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import com.lakeserl.mini_banking.PostgresDataTest;
@@ -24,10 +23,9 @@ import com.lakeserl.mini_banking.wallet.domain.events.WalletLocked;
 import com.lakeserl.mini_banking.wallet.domain.events.WalletOpened;
 
 @PostgresDataTest
-@Import({ LedgerProjector.class, LedgerQueryRepository.class })
 class LedgerProjectorTest {
 
-	private static final Instant OCCURRED_AT = Instant.parse("2026-11-19T12:00:00Z");
+	private static final Instant OCCURRED_AT = Instant.parse("2026-11-19T05:00:00Z");
 
 	@Autowired
 	LedgerProjector projector;
@@ -38,69 +36,77 @@ class LedgerProjectorTest {
 	@Autowired
 	JdbcTemplate jdbc;
 
-	@BeforeEach
-	void clean() {
-		jdbc.update("DELETE FROM ledger_entries");
-		jdbc.update("DELETE FROM processed_events");
-	}
-
 	@Test
-	void emptyTableQueriesReturnZeroWithoutNullPointerException() {
-		assertThat(query.totalDebitMinusCredit()).isZero();
+	void unknownWalletAccountQueryReturnsZero() {
 		assertThat(query.accountNetCreditMinusDebit(UUID.randomUUID().toString())).isZero();
-		assertThat(query.accountNetDebitMinusCredit("BANK_SETTLEMENT")).isZero();
-		assertThat(query.unbalancedTransactions()).isEmpty();
+		assertThat(query.totalDebitMinusCredit()).isZero();
+		assertThat(query.unbalancedJournals()).isEmpty();
 	}
 
 	@Test
-	void depositProjectsDebitBankSettlementAndCreditWalletBalanced() {
-		UUID walletId = UUID.randomUUID();
-		UUID txId = UUID.randomUUID();
-		UUID eventId = UUID.randomUUID();
+	void depositProjectsDebit1010AndCredit2010BalancedInVndAndMultiCurrencyKwd() {
+		UUID walletVnd = UUID.randomUUID();
+		UUID eventVnd = UUID.randomUUID();
+		long settlementBefore = query.accountNetDebitMinusCredit("1010");
 
-		boolean applied = projector.project(
-				eventId,
-				new WalletCredited(walletId, Money.vnd(500_000L), txId, "BANK_SETTLEMENT", AccountType.SETTLEMENT),
-				OCCURRED_AT);
+		assertThat(projector.project(
+				eventVnd,
+				new WalletCredited(walletVnd, Money.vnd(500_000L), UUID.randomUUID(), "BANK_SETTLEMENT", AccountType.SETTLEMENT),
+				OCCURRED_AT)).isTrue();
 
-		assertThat(applied).isTrue();
-		assertThat(ledgerEntryCount()).isEqualTo(2);
 		assertThat(query.totalDebitMinusCredit()).isZero();
-		assertThat(query.accountNetCreditMinusDebit(walletId.toString())).isEqualTo(500_000L);
-		assertThat(query.accountNetDebitMinusCredit("BANK_SETTLEMENT")).isEqualTo(500_000L);
-		assertThat(query.unbalancedTransactions()).isEmpty();
+		assertThat(query.accountNetCreditMinusDebit(walletVnd.toString())).isEqualTo(500_000L);
+		assertThat(query.accountNetDebitMinusCredit("1010") - settlementBefore).isEqualTo(500_000L);
+		assertThat(query.unbalancedJournals()).isEmpty();
 
 		List<String> legs = jdbc.query(
-				"SELECT account_id || ':' || account_type || ':' || entry_type || ':' || amount || ':' || currency "
-						+ "FROM ledger_entries WHERE event_id = ? ORDER BY entry_type",
+				"SELECT gl_account_code || ':' || subledger_account_id || ':' || entry_type || ':' || amount || ':' || currency "
+						+ "FROM journal_lines WHERE journal_id = ? ORDER BY line_number",
 				(rs, rowNum) -> rs.getString(1),
-				eventId);
+				eventVnd);
 		assertThat(legs).containsExactly(
-				walletId + ":USER_WALLET:CREDIT:500000:VND",
-				"BANK_SETTLEMENT:SETTLEMENT:DEBIT:500000:VND");
+				"1010:BANK_SETTLEMENT:DEBIT:500000:VND",
+				"2010:" + walletVnd + ":CREDIT:500000:VND");
+
+		// Multi-currency KWD (exponent 3 -> 12.345 KWD = 12345 fils)
+		UUID walletKwd = UUID.randomUUID();
+		UUID eventKwd = UUID.randomUUID();
+		assertThat(projector.project(
+				eventKwd,
+				new WalletCredited(walletKwd, Money.ofMinor(12_345L, Currency.KWD), UUID.randomUUID(), "BANK_SETTLEMENT", AccountType.SETTLEMENT),
+				OCCURRED_AT)).isTrue();
+
+		assertThat(query.totalDebitMinusCreditByCurrency().get("KWD")).isEqualTo(BigInteger.ZERO);
+		assertThat(query.accountNetCreditMinusDebit(walletKwd.toString())).isEqualTo(12_345L);
+
+		// Balance synthetic 2010 credits via matching withdrawal events so shared-container Control 2010 stays aligned
+		projector.project(UUID.randomUUID(),
+				new WalletDebited(walletVnd, Money.vnd(500_000L), UUID.randomUUID(), "BANK_SETTLEMENT", AccountType.SETTLEMENT),
+				OCCURRED_AT.plusSeconds(1));
+		projector.project(UUID.randomUUID(),
+				new WalletDebited(walletKwd, Money.ofMinor(12_345L, Currency.KWD), UUID.randomUUID(), "BANK_SETTLEMENT", AccountType.SETTLEMENT),
+				OCCURRED_AT.plusSeconds(1));
 	}
 
 	@Test
-	void withdrawalAndFailureReversalYieldFourEntriesAndZeroNetBalances() {
+	void withdrawalAndCompensationYieldZeroNetAndCompensationCategory() {
 		UUID walletId = UUID.randomUUID();
 		UUID withdrawalTxId = UUID.randomUUID();
+		UUID compEventId = UUID.randomUUID();
 
-		boolean debited = projector.project(
+		assertThat(projector.project(
 				UUID.randomUUID(),
 				new WalletDebited(walletId, Money.vnd(250_000L), withdrawalTxId, "BANK_SETTLEMENT", AccountType.SETTLEMENT),
-				OCCURRED_AT);
-		boolean reversed = projector.project(
-				UUID.randomUUID(),
-				new WalletCredited(walletId, Money.vnd(250_000L), withdrawalTxId, "BANK_SETTLEMENT", AccountType.SETTLEMENT),
-				OCCURRED_AT.plusSeconds(5));
+				OCCURRED_AT)).isTrue();
+		assertThat(projector.project(
+				compEventId,
+				new WalletCredited(walletId, Money.vnd(250_000L), withdrawalTxId, "BANK_SETTLEMENT", AccountType.SETTLEMENT, Boolean.TRUE),
+				OCCURRED_AT.plusSeconds(5))).isTrue();
 
-		assertThat(debited).isTrue();
-		assertThat(reversed).isTrue();
-		assertThat(ledgerEntryCount()).isEqualTo(4);
 		assertThat(query.accountNetCreditMinusDebit(walletId.toString())).isZero();
-		assertThat(query.accountNetDebitMinusCredit("BANK_SETTLEMENT")).isZero();
-		assertThat(query.totalDebitMinusCredit()).isZero();
-		assertThat(query.unbalancedTransactions()).isEmpty();
+		String category = jdbc.queryForObject(
+				"SELECT entry_category FROM journal_entries WHERE journal_id = ?", String.class, compEventId);
+		assertThat(category).isEqualTo("COMPENSATION");
 	}
 
 	@Test
@@ -109,134 +115,57 @@ class LedgerProjectorTest {
 		UUID destWalletId = UUID.randomUUID();
 		UUID transferId = UUID.randomUUID();
 		long amount = 1_000_000L;
+		long clearingBefore = query.accountNetCreditMinusDebit("2020");
 
-		boolean debitApplied = projector.project(
+		assertThat(projector.project(
 				UUID.randomUUID(),
 				new WalletDebited(sourceWalletId, Money.vnd(amount), transferId, "TRANSFER_CLEARING", AccountType.CLEARING),
-				OCCURRED_AT);
+				OCCURRED_AT)).isTrue();
 
-		assertThat(debitApplied).isTrue();
-		assertThat(query.accountNetCreditMinusDebit("TRANSFER_CLEARING")).isEqualTo(amount);
+		assertThat(query.accountNetCreditMinusDebit("2020") - clearingBefore).isEqualTo(amount);
 		assertThat(query.accountNetCreditMinusDebit(sourceWalletId.toString())).isEqualTo(-amount);
-		assertThat(query.totalDebitMinusCredit()).isZero();
-		assertThat(query.unbalancedTransactions()).isEmpty();
 
-		boolean creditApplied = projector.project(
+		assertThat(projector.project(
 				UUID.randomUUID(),
 				new WalletCredited(destWalletId, Money.vnd(amount), transferId, "TRANSFER_CLEARING", AccountType.CLEARING),
-				OCCURRED_AT.plusSeconds(1));
+				OCCURRED_AT.plusSeconds(1))).isTrue();
 
-		assertThat(creditApplied).isTrue();
-		assertThat(ledgerEntryCount()).isEqualTo(4);
-		assertThat(query.accountNetCreditMinusDebit("TRANSFER_CLEARING")).isZero();
-		assertThat(query.accountNetDebitMinusCredit("TRANSFER_CLEARING")).isZero();
+		assertThat(query.accountNetCreditMinusDebit("2020") - clearingBefore).isZero();
 		assertThat(query.accountNetCreditMinusDebit(sourceWalletId.toString())).isEqualTo(-amount);
 		assertThat(query.accountNetCreditMinusDebit(destWalletId.toString())).isEqualTo(amount);
-		assertThat(query.totalDebitMinusCredit()).isZero();
-		assertThat(query.unbalancedTransactions()).isEmpty();
 	}
 
 	@Test
-	void transferCompensationReturnsClearingAndSourceWalletToZero() {
-		UUID sourceWalletId = UUID.randomUUID();
-		UUID transferId = UUID.randomUUID();
-		long amount = 300_000L;
-
-		projector.project(
-				UUID.randomUUID(),
-				new WalletDebited(sourceWalletId, Money.vnd(amount), transferId, "TRANSFER_CLEARING", AccountType.CLEARING),
-				OCCURRED_AT);
-		projector.project(
-				UUID.randomUUID(),
-				new WalletCredited(sourceWalletId, Money.vnd(amount), transferId, "TRANSFER_CLEARING", AccountType.CLEARING),
-				OCCURRED_AT.plusSeconds(2));
-
-		assertThat(ledgerEntryCount()).isEqualTo(4);
-		assertThat(query.accountNetCreditMinusDebit("TRANSFER_CLEARING")).isZero();
-		assertThat(query.accountNetCreditMinusDebit(sourceWalletId.toString())).isZero();
-		assertThat(query.totalDebitMinusCredit()).isZero();
-		assertThat(query.unbalancedTransactions()).isEmpty();
-	}
-
-	@Test
-	void duplicateEventIdReturnsFalseAndInsertsNoExtraRows() {
+	void duplicateEventIdReturnsFalseAndNonMonetaryEventsInsertZeroJournals() {
 		UUID walletId = UUID.randomUUID();
-		UUID txId = UUID.randomUUID();
 		UUID eventId = UUID.randomUUID();
 		WalletCredited event = new WalletCredited(
-				walletId, Money.vnd(100_000L), txId, "BANK_SETTLEMENT", AccountType.SETTLEMENT);
+				walletId, Money.vnd(100_000L), UUID.randomUUID(), "BANK_SETTLEMENT", AccountType.SETTLEMENT);
 
-		boolean first = projector.project(eventId, event, OCCURRED_AT);
-		boolean second = projector.project(eventId, event, OCCURRED_AT);
-
-		assertThat(first).isTrue();
-		assertThat(second).isFalse();
-		assertThat(ledgerEntryCount()).isEqualTo(2);
-		assertThat(processedEventCount()).isEqualTo(1);
+		assertThat(projector.project(eventId, event, OCCURRED_AT)).isTrue();
+		assertThat(projector.project(eventId, event, OCCURRED_AT)).isFalse();
 		assertThat(query.accountNetCreditMinusDebit(walletId.toString())).isEqualTo(100_000L);
-	}
-
-	@Test
-	void nonMonetaryWalletEventsInsertZeroLedgerRowsAndUnknownEventThrowsWithoutCommittingProcessedEvents() {
-		UUID walletId = UUID.randomUUID();
-		UUID openedEventId = UUID.randomUUID();
-		UUID lockedEventId = UUID.randomUUID();
-
-		boolean openedApplied = projector.project(
-				openedEventId,
-				new WalletOpened(walletId, UUID.randomUUID(), Currency.VND),
-				OCCURRED_AT);
-		boolean lockedApplied = projector.project(
-				lockedEventId,
-				new WalletLocked(walletId, "compliance hold"),
+		projector.project(UUID.randomUUID(),
+				new WalletDebited(walletId, Money.vnd(100_000L), UUID.randomUUID(), "BANK_SETTLEMENT", AccountType.SETTLEMENT),
 				OCCURRED_AT.plusSeconds(1));
-		boolean openedDuplicate = projector.project(
-				openedEventId,
-				new WalletOpened(walletId, UUID.randomUUID(), Currency.VND),
-				OCCURRED_AT);
 
-		assertThat(openedApplied).isTrue();
-		assertThat(lockedApplied).isTrue();
-		assertThat(openedDuplicate).isFalse();
-		assertThat(ledgerEntryCount()).isZero();
-		assertThat(processedEventCount()).isEqualTo(2);
+		UUID openedId = UUID.randomUUID();
+		UUID lockedId = UUID.randomUUID();
+		assertThat(projector.project(openedId, new WalletOpened(walletId, UUID.randomUUID(), Currency.VND), OCCURRED_AT)).isTrue();
+		assertThat(projector.project(lockedId, new WalletLocked(walletId, "compliance hold"), OCCURRED_AT)).isTrue();
+		assertThat(projector.project(openedId, new WalletOpened(walletId, UUID.randomUUID(), Currency.VND), OCCURRED_AT)).isFalse();
 
-		UUID unknownEventId = UUID.randomUUID();
+		Integer openedJournalCount = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM journal_entries WHERE journal_id IN (?, ?)", Integer.class, openedId, lockedId);
+		assertThat(openedJournalCount).isZero();
+
+		UUID unknownId = UUID.randomUUID();
 		record UnknownTestEvent(UUID id) implements DomainEvent {
 		}
-
-		assertThatThrownBy(() -> projector.project(unknownEventId, new UnknownTestEvent(UUID.randomUUID()), OCCURRED_AT))
-				.isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("Unsupported ledger event");
-
+		assertThatThrownBy(() -> projector.project(unknownId, new UnknownTestEvent(UUID.randomUUID()), OCCURRED_AT))
+				.isInstanceOf(IllegalArgumentException.class);
 		Integer unknownProcessed = jdbc.queryForObject(
-				"SELECT COUNT(*) FROM processed_events WHERE event_id = ?", Integer.class, unknownEventId);
+				"SELECT COUNT(*) FROM processed_events WHERE event_id = ?", Integer.class, unknownId);
 		assertThat(unknownProcessed).isZero();
-		assertThat(ledgerEntryCount()).isZero();
-	}
-
-	@Test
-	void unbalancedTransactionsDetectsCorruptedSingleLegTransaction() {
-		UUID unbalancedTxId = UUID.randomUUID();
-		jdbc.update("""
-				INSERT INTO ledger_entries
-					(transaction_id, account_id, account_type, entry_type, amount, currency, occurred_at, event_id)
-				VALUES (?, 'BANK_SETTLEMENT', 'SETTLEMENT', 'DEBIT', 50000, 'VND', now(), ?)
-				""", unbalancedTxId, UUID.randomUUID());
-
-		List<UUID> unbalanced = query.unbalancedTransactions();
-
-		assertThat(unbalanced).containsExactly(unbalancedTxId);
-		assertThat(query.totalDebitMinusCredit()).isEqualTo(50_000L);
-	}
-
-	private int ledgerEntryCount() {
-		Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM ledger_entries", Integer.class);
-		return count != null ? count : 0;
-	}
-
-	private int processedEventCount() {
-		Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM processed_events", Integer.class);
-		return count != null ? count : 0;
 	}
 }

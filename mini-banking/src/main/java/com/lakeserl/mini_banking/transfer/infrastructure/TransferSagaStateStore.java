@@ -49,7 +49,11 @@ public class TransferSagaStateStore {
 	public record ClaimedStuckSaga(int retryCount, UUID leaseToken) {
 	}
 
-	public record InFlightClearingSaga(UUID transferId, long amount, TransferStatus status, Instant updatedAt) {
+	public record InFlightClearingSaga(UUID transferId, long amount, Currency currency, TransferStatus status,
+			Instant updatedAt) {
+		public InFlightClearingSaga(UUID transferId, long amount, TransferStatus status, Instant updatedAt) {
+			this(transferId, amount, Currency.VND, status, updatedAt);
+		}
 	}
 
 	public record TransferSagaSummary(UUID transferId, UUID sourceWalletId, UUID destinationWalletId, long amount,
@@ -65,6 +69,7 @@ public class TransferSagaStateStore {
 			SELECT COALESCE(SUM(amount), 0)
 			FROM transfer_saga_state
 			WHERE source_wallet_id = ?
+			  AND currency = ?
 			  AND transfer_type = 'STANDARD'
 			  AND status IN ('INITIATED', 'DEBITED', 'COMPLETED')
 			  AND created_at >= now() - interval '24 hours'
@@ -197,7 +202,7 @@ public class TransferSagaStateStore {
 			""";
 
 	private static final String FIND_STALE_IN_FLIGHT_CLEARING = """
-			SELECT transfer_id, amount, status, updated_at
+			SELECT transfer_id, amount, currency, status, updated_at
 			FROM transfer_saga_state
 			WHERE status IN ('DEBITED', 'REVERSING')
 			  AND updated_at <= ?
@@ -258,9 +263,6 @@ public class TransferSagaStateStore {
 		Objects.requireNonNull(destinationWalletId, "destinationWalletId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		Objects.requireNonNull(type, "type must not be null");
-		if (amount.currency() != Currency.VND) {
-			throw new IllegalArgumentException("amount currency must be VND");
-		}
 		if (!amount.isPositive()) {
 			throw new IllegalArgumentException("amount must be positive");
 		}
@@ -275,8 +277,8 @@ public class TransferSagaStateStore {
 			return false;
 		}
 		if (type == TransferType.STANDARD) {
-			long spent24h = sumOutgoingLast24Hours(sourceWalletId);
-			enforceDailyLimit(sourceWalletId, spent24h, amount.amount(), dailyLimitVnd);
+			long spent24h = sumOutgoingLast24Hours(sourceWalletId, amount.currency());
+			enforceDailyLimit(sourceWalletId, spent24h, amount.amount(), dailyLimitVnd, amount.currency());
 		}
 
 		try {
@@ -394,8 +396,13 @@ public class TransferSagaStateStore {
 	}
 
 	public long sumOutgoingLast24Hours(UUID sourceWalletId) {
+		return sumOutgoingLast24Hours(sourceWalletId, Currency.VND);
+	}
+
+	public long sumOutgoingLast24Hours(UUID sourceWalletId, Currency currency) {
 		Objects.requireNonNull(sourceWalletId, "sourceWalletId must not be null");
-		Long total = jdbc.queryForObject(SUM_OUTGOING_24H, Long.class, sourceWalletId);
+		Objects.requireNonNull(currency, "currency must not be null");
+		Long total = jdbc.queryForObject(SUM_OUTGOING_24H, Long.class, sourceWalletId, currency.name());
 		return total != null ? total : 0L;
 	}
 
@@ -406,7 +413,7 @@ public class TransferSagaStateStore {
 	}
 
 	private static void enforceDailyLimit(UUID sourceWalletId, long spent24h, long requestedAmount,
-			long dailyLimitVnd) {
+			long dailyLimit, Currency currency) {
 		long projectedTotal;
 		try {
 			projectedTotal = Math.addExact(spent24h, requestedAmount);
@@ -414,9 +421,9 @@ public class TransferSagaStateStore {
 			throw new TransferPolicyViolationException(
 					"Daily outgoing transfer limit exceeded for wallet " + sourceWalletId);
 		}
-		if (projectedTotal > dailyLimitVnd) {
+		if (projectedTotal > dailyLimit) {
 			throw new TransferPolicyViolationException(
-					"Daily outgoing transfer limit of " + dailyLimitVnd + " VND exceeded for wallet "
+					"Daily outgoing transfer limit of " + dailyLimit + " " + currency + " exceeded for wallet "
 							+ sourceWalletId);
 		}
 	}
@@ -433,6 +440,7 @@ public class TransferSagaStateStore {
 				(rs, i) -> new InFlightClearingSaga(
 						rs.getObject("transfer_id", UUID.class),
 						rs.getLong("amount"),
+						Currency.valueOf(rs.getString("currency")),
 						TransferStatus.valueOf(rs.getString("status")),
 						rs.getObject("updated_at", OffsetDateTime.class).toInstant()),
 				OffsetDateTime.ofInstant(cutoff, ZoneOffset.UTC));

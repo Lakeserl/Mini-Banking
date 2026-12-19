@@ -20,7 +20,6 @@ import com.lakeserl.mini_banking.deposit.domain.events.DepositBankVerified;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositConfirmed;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositFailed;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositRequested;
-import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
 import com.lakeserl.mini_banking.shared.domain.Money;
 import com.lakeserl.mini_banking.transfer.domain.TransferType;
@@ -253,7 +252,7 @@ public class TransactionHistoryProjector {
 			case TransferInitiated e -> {
 				if (e.transferId() == null || e.sourceWalletId() == null || e.destinationWalletId() == null
 						|| e.type() == null || e.amount() == null || !e.amount().isPositive()
-						|| e.amount().currency() != Currency.VND) {
+						|| e.amount().currency() == null) {
 					throw new IllegalArgumentException("Invalid TransferInitiated event");
 				}
 			}
@@ -270,7 +269,7 @@ public class TransactionHistoryProjector {
 
 	private static void validateAmount(UUID txId, UUID walletId, Money amount) {
 		if (txId == null || walletId == null || amount == null || !amount.isPositive()
-				|| amount.currency() != Currency.VND) {
+				|| amount.currency() == null) {
 			throw new IllegalArgumentException("Invalid transaction amount or identity");
 		}
 	}

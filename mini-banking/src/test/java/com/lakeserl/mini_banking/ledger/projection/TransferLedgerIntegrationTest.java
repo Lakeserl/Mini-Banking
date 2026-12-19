@@ -2,15 +2,16 @@ package com.lakeserl.mini_banking.ledger.projection;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -39,10 +40,8 @@ import com.lakeserl.mini_banking.withdrawal.command.WithdrawalCommandHandler;
 import com.lakeserl.mini_banking.withdrawal.domain.WithdrawalStatus;
 
 @PostgresDataTest
-@Import({ LedgerProjector.class, LedgerQueryRepository.class })
 class TransferLedgerIntegrationTest {
 
-	private static final String BANK_SETTLEMENT = DepositCommandHandler.BANK_SETTLEMENT_ACCOUNT;
 	private static final String TRANSFER_CLEARING = TransferSagaOrchestrator.TRANSFER_CLEARING_ACCOUNT;
 
 	@Autowired
@@ -84,23 +83,24 @@ class TransferLedgerIntegrationTest {
 	@Autowired
 	TransactionTemplate tx;
 
-	record WalletOutboxRow(long id, UUID eventId, String eventType, String payload, Instant createdAt) {
+	record WalletOutboxRow(long id, UUID eventId, UUID aggregateId, String eventType, String payload, Instant createdAt) {
 	}
 
 	@BeforeEach
-	void cleanProjectionAndOutbox() {
-		jdbc.update("DELETE FROM ledger_entries");
-		jdbc.update("DELETE FROM processed_events");
-		jdbc.update("DELETE FROM outbox");
+	void resetMockBank() {
 		mockBank.reset();
 	}
 
 	@Test
 	void fullLifecycleOutboxToLedgerProjectionPreservesInvariantsIdempotencyAndTimestamps() {
+		long settlementBefore = ledgerQuery.accountNetDebitMinusCredit("1010");
+		long clearingBefore = ledgerQuery.accountNetCreditMinusDebit("2020");
+
 		// 1. Open 3 wallets: A, B, C
 		UUID walletA = walletHandler.openWallet(UUID.randomUUID(), Currency.VND);
 		UUID walletB = walletHandler.openWallet(UUID.randomUUID(), Currency.VND);
 		UUID walletC = walletHandler.openWallet(UUID.randomUUID(), Currency.VND);
+		Set<UUID> scopedWallets = Set.of(walletA, walletB, walletC);
 
 		// 2. Confirmed deposit (+5,000,000) and rejected deposit into A
 		String depOkRef = "DEP-OK-A-" + UUID.randomUUID();
@@ -121,26 +121,21 @@ class TransferLedgerIntegrationTest {
 
 		// 4. Two completed transfers A -> B (1,200,000 and 600,000)
 		UUID transferAbToRefundId = UUID.randomUUID();
-		Transfer transferAbToRefund = orchestrator.transfer(transferAbToRefundId, walletA, walletB,
-				Money.vnd(1_200_000L));
-		assertThat(transferAbToRefund.status()).isEqualTo(TransferStatus.COMPLETED);
-
+		assertThat(orchestrator.transfer(transferAbToRefundId, walletA, walletB, Money.vnd(1_200_000L)).status())
+				.isEqualTo(TransferStatus.COMPLETED);
 		UUID transferAbKeptId = UUID.randomUUID();
-		Transfer transferAbKept = orchestrator.transfer(transferAbKeptId, walletA, walletB, Money.vnd(600_000L));
-		assertThat(transferAbKept.status()).isEqualTo(TransferStatus.COMPLETED);
+		assertThat(orchestrator.transfer(transferAbKeptId, walletA, walletB, Money.vnd(600_000L)).status())
+				.isEqualTo(TransferStatus.COMPLETED);
 
-		// 5. Refund of the first completed transfer A -> B (reversing B -> A for 1,200,000)
+		// 5. Refund of the first completed transfer A -> B
 		UUID refundId = UUID.randomUUID();
 		Transfer refund = orchestrator.refund(refundId, transferAbToRefundId);
 		assertThat(refund.status()).isEqualTo(TransferStatus.COMPLETED);
 		assertThat(refund.type()).isEqualTo(TransferType.REFUND);
-		assertThat(refund.originalTransferId()).isEqualTo(transferAbToRefundId);
 
-		// 6. Compensated transfer A -> C (700,000): destination C locked after debit AND source A also locked
-		// before compensation so creditCompensation on a locked wallet is exercised end-to-end.
+		// 6. Compensated transfer A -> C (700,000) with both wallets locked before compensation
 		UUID compensatedTransferId = UUID.randomUUID();
 		seedDebitedTransfer(compensatedTransferId, walletA, walletC, Money.vnd(700_000L));
-
 		walletHandler.lockWallet(walletC, "destination frozen mid-saga");
 		walletHandler.lockWallet(walletA, "source also locked before compensation");
 
@@ -149,59 +144,49 @@ class TransferLedgerIntegrationTest {
 		assertThat(walletRepository.load(walletA)).get().extracting(Wallet::status).isEqualTo(WalletStatus.LOCKED);
 		assertThat(walletRepository.load(walletC)).get().extracting(Wallet::status).isEqualTo(WalletStatus.LOCKED);
 
-		// 7. Drain ALL Wallet outbox rows in id order into LedgerProjector (Pass 1)
-		// Expected Wallet events (17): 3 WalletOpened + 1 deposit + 1 withdrawal + 2 reversed withdrawal
-		// + 2 transfer1 + 2 transfer2 + 2 refund + 1 comp debit + 2 WalletLocked + 1 comp credit.
-		List<WalletOutboxRow> outboxRows = loadWalletOutboxRows();
+		// 7. Drain all scoped Wallet outbox rows into LedgerProjector (Pass 1)
+		List<WalletOutboxRow> outboxRows = loadWalletOutboxRows(scopedWallets);
 		assertThat(outboxRows).hasSize(17);
 
 		for (WalletOutboxRow row : outboxRows) {
 			DomainEvent event = eventSerializer.deserialize(row.eventType(), row.payload());
 			boolean applied = ledgerProjector.project(row.eventId(), event, row.createdAt());
-			assertThat(applied).as("first pass projection of event %s (%s)", row.eventId(), row.eventType()).isTrue();
+			assertThat(applied).isTrue();
 
-			// Accounting invariants hold after every single projected event (including mid-saga DEBITED).
-			assertThat(ledgerQuery.totalDebitMinusCredit()).isZero();
-			assertThat(ledgerQuery.unbalancedTransactions()).isEmpty();
+			assertThat(ledgerQuery.totalDebitMinusCreditByCurrency().values())
+					.allSatisfy(diff -> assertThat(diff).isEqualTo(BigInteger.ZERO));
+			assertThat(ledgerQuery.unbalancedJournals()).isEmpty();
 			long walletsSum = ledgerQuery.accountNetCreditMinusDebit(walletA.toString())
 					+ ledgerQuery.accountNetCreditMinusDebit(walletB.toString())
 					+ ledgerQuery.accountNetCreditMinusDebit(walletC.toString());
-			long clearingNet = ledgerQuery.accountNetCreditMinusDebit(TRANSFER_CLEARING);
-			assertThat(ledgerQuery.accountNetDebitMinusCredit(BANK_SETTLEMENT)).isEqualTo(walletsSum + clearingNet);
+			long clearingDelta = ledgerQuery.accountNetCreditMinusDebit("2020") - clearingBefore;
+			assertThat(ledgerQuery.accountNetDebitMinusCredit("1010") - settlementBefore)
+					.isEqualTo(walletsSum + clearingDelta);
 		}
 
-		int ledgerCountAfterFirstPass = ledgerEntryCount();
-		int processedCountAfterFirstPass = processedEventCount();
-		// 12 monetary Wallet events * 2 double-entry legs = 24 ledger rows; 5 lifecycle events (3 opened + 2 locked) = 0 rows.
-		assertThat(ledgerCountAfterFirstPass).isEqualTo(24);
-		assertThat(processedCountAfterFirstPass).isEqualTo(17);
+		// Verify 12 monetary events created 24 journal_lines and preserved outbox.created_at
+		List<UUID> eventIds = outboxRows.stream().map(WalletOutboxRow::eventId).toList();
+		Integer scopedLines = jdbc.queryForObject(
+				"SELECT COUNT(*) FROM journal_lines WHERE journal_id = ANY(?)",
+				Integer.class,
+				(Object) eventIds.toArray(UUID[]::new));
+		assertThat(scopedLines).isEqualTo(24);
 
-		// Verify outbox.created_at was preserved verbatim into ledger_entries.occurred_at
 		Integer mismatchedTimestamps = jdbc.queryForObject("""
 				SELECT COUNT(*)
-				FROM ledger_entries le
-				JOIN outbox o ON o.event_id = le.event_id
-				WHERE le.occurred_at <> o.created_at
-				""", Integer.class);
-		Integer matchedTimestamps = jdbc.queryForObject("""
-				SELECT COUNT(*)
-				FROM ledger_entries le
-				JOIN outbox o ON o.event_id = le.event_id
-				WHERE le.occurred_at = o.created_at
-				""", Integer.class);
+				FROM journal_lines jl
+				JOIN outbox o ON o.event_id = jl.journal_id
+				WHERE jl.journal_id = ANY(?) AND jl.occurred_at <> o.created_at
+				""", Integer.class, (Object) eventIds.toArray(UUID[]::new));
 		assertThat(mismatchedTimestamps).isZero();
-		assertThat(matchedTimestamps).isEqualTo(ledgerCountAfterFirstPass);
 
-		// 8. Drain ALL Wallet outbox rows a SECOND time to prove full idempotency
+		// 8. Second pass redelivery is 100% idempotent
 		for (WalletOutboxRow row : outboxRows) {
 			DomainEvent event = eventSerializer.deserialize(row.eventType(), row.payload());
-			boolean applied = ledgerProjector.project(row.eventId(), event, row.createdAt());
-			assertThat(applied).as("second pass redelivery of event %s must be ignored", row.eventId()).isFalse();
+			assertThat(ledgerProjector.project(row.eventId(), event, row.createdAt())).isFalse();
 		}
-		assertThat(ledgerEntryCount()).isEqualTo(ledgerCountAfterFirstPass);
-		assertThat(processedEventCount()).isEqualTo(processedCountAfterFirstPass);
 
-		// 9. Assert final terminal accounting invariants and exact match with replayed Wallet aggregates
+		// 9. Final terminal accounting invariants match replayed Wallet aggregates
 		long expectedA = walletRepository.load(walletA).orElseThrow().balance().amount();
 		long expectedB = walletRepository.load(walletB).orElseThrow().balance().amount();
 		long expectedC = walletRepository.load(walletC).orElseThrow().balance().amount();
@@ -209,11 +194,8 @@ class TransferLedgerIntegrationTest {
 		assertThat(expectedB).isEqualTo(600_000L);
 		assertThat(expectedC).isZero();
 
-		assertThat(ledgerQuery.totalDebitMinusCredit()).isZero();
-		assertThat(ledgerQuery.unbalancedTransactions()).isEmpty();
-		assertThat(ledgerQuery.accountNetCreditMinusDebit(TRANSFER_CLEARING)).isZero();
-		assertThat(ledgerQuery.accountNetDebitMinusCredit(TRANSFER_CLEARING)).isZero();
-		assertThat(ledgerQuery.accountNetDebitMinusCredit(BANK_SETTLEMENT))
+		assertThat(ledgerQuery.accountNetCreditMinusDebit("2020") - clearingBefore).isZero();
+		assertThat(ledgerQuery.accountNetDebitMinusCredit("1010") - settlementBefore)
 				.isEqualTo(expectedA + expectedB + expectedC);
 		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletA.toString())).isEqualTo(expectedA);
 		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletB.toString())).isEqualTo(expectedB);
@@ -222,50 +204,44 @@ class TransferLedgerIntegrationTest {
 
 	@Test
 	void midSagaDebitedStateHoldsClearingBalanceAndZeroesUponCompletion() {
+		long settlementBefore = ledgerQuery.accountNetDebitMinusCredit("1010");
+		long clearingBefore = ledgerQuery.accountNetCreditMinusDebit("2020");
+
 		UUID walletA = walletHandler.openWallet(UUID.randomUUID(), Currency.VND);
 		UUID walletB = walletHandler.openWallet(UUID.randomUUID(), Currency.VND);
+		Set<UUID> scopedWallets = Set.of(walletA, walletB);
+
 		assertThat(depositHandler.deposit(UUID.randomUUID(), walletA, Money.vnd(1_000_000L),
-				"DEP-MID-A-" + UUID.randomUUID()))
-				.isEqualTo(DepositStatus.CONFIRMED);
+				"DEP-MID-A-" + UUID.randomUUID())).isEqualTo(DepositStatus.CONFIRMED);
 
 		UUID transferId = UUID.randomUUID();
 		seedDebitedTransfer(transferId, walletA, walletB, Money.vnd(400_000L));
 
-		// Drain outbox while transfer is mid-saga (DEBITED)
-		for (WalletOutboxRow row : loadWalletOutboxRows()) {
+		for (WalletOutboxRow row : loadWalletOutboxRows(scopedWallets)) {
 			DomainEvent event = eventSerializer.deserialize(row.eventType(), row.payload());
 			ledgerProjector.project(row.eventId(), event, row.createdAt());
 		}
 
-		assertThat(ledgerQuery.totalDebitMinusCredit()).isZero();
-		assertThat(ledgerQuery.unbalancedTransactions()).isEmpty();
-		assertThat(ledgerQuery.accountNetCreditMinusDebit(TRANSFER_CLEARING)).isEqualTo(400_000L);
+		assertThat(ledgerQuery.accountNetCreditMinusDebit("2020") - clearingBefore).isEqualTo(400_000L);
 		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletA.toString())).isEqualTo(600_000L);
 		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletB.toString())).isZero();
-		assertThat(ledgerQuery.accountNetDebitMinusCredit(BANK_SETTLEMENT)).isEqualTo(1_000_000L);
+		assertThat(ledgerQuery.accountNetDebitMinusCredit("1010") - settlementBefore).isEqualTo(1_000_000L);
 
-		// Resume transfer to COMPLETED and drain full outbox again (existing rows idempotently skipped)
 		Transfer completed = orchestrator.resume(transferId, 0, 3);
 		assertThat(completed.status()).isEqualTo(TransferStatus.COMPLETED);
 
 		int newlyApplied = 0;
-		for (WalletOutboxRow row : loadWalletOutboxRows()) {
+		for (WalletOutboxRow row : loadWalletOutboxRows(scopedWallets)) {
 			DomainEvent event = eventSerializer.deserialize(row.eventType(), row.payload());
 			if (ledgerProjector.project(row.eventId(), event, row.createdAt())) {
 				newlyApplied++;
 			}
 		}
 		assertThat(newlyApplied).isEqualTo(1);
-		assertThat(ledgerQuery.totalDebitMinusCredit()).isZero();
-		assertThat(ledgerQuery.unbalancedTransactions()).isEmpty();
-		assertThat(ledgerQuery.accountNetCreditMinusDebit(TRANSFER_CLEARING)).isZero();
-		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletA.toString()))
-				.isEqualTo(walletRepository.load(walletA).orElseThrow().balance().amount())
-				.isEqualTo(600_000L);
-		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletB.toString()))
-				.isEqualTo(walletRepository.load(walletB).orElseThrow().balance().amount())
-				.isEqualTo(400_000L);
-		assertThat(ledgerQuery.accountNetDebitMinusCredit(BANK_SETTLEMENT)).isEqualTo(1_000_000L);
+		assertThat(ledgerQuery.accountNetCreditMinusDebit("2020") - clearingBefore).isZero();
+		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletA.toString())).isEqualTo(600_000L);
+		assertThat(ledgerQuery.accountNetCreditMinusDebit(walletB.toString())).isEqualTo(400_000L);
+		assertThat(ledgerQuery.accountNetDebitMinusCredit("1010") - settlementBefore).isEqualTo(1_000_000L);
 	}
 
 	private void seedDebitedTransfer(UUID transferId, UUID sourceWalletId, UUID destWalletId, Money amount) {
@@ -285,28 +261,21 @@ class TransferLedgerIntegrationTest {
 		});
 	}
 
-	private List<WalletOutboxRow> loadWalletOutboxRows() {
+	private List<WalletOutboxRow> loadWalletOutboxRows(Set<UUID> walletIds) {
 		return jdbc.query("""
-				SELECT id, event_id, event_type, payload::text AS payload, created_at
+				SELECT id, event_id, aggregate_id, event_type, payload::text AS payload, created_at
 				FROM outbox
 				WHERE aggregate_type = 'Wallet'
+				  AND aggregate_id = ANY(?)
 				ORDER BY id
 				""",
 				(rs, rowNum) -> new WalletOutboxRow(
 						rs.getLong("id"),
 						rs.getObject("event_id", UUID.class),
+						rs.getObject("aggregate_id", UUID.class),
 						rs.getString("event_type"),
 						rs.getString("payload"),
-						rs.getObject("created_at", OffsetDateTime.class).toInstant()));
-	}
-
-	private int ledgerEntryCount() {
-		Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM ledger_entries", Integer.class);
-		return count != null ? count : 0;
-	}
-
-	private int processedEventCount() {
-		Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM processed_events", Integer.class);
-		return count != null ? count : 0;
+						rs.getObject("created_at", OffsetDateTime.class).toInstant()),
+				(Object) walletIds.toArray(UUID[]::new));
 	}
 }

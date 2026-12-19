@@ -22,6 +22,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import com.lakeserl.mini_banking.ledger.application.JournalPostingService;
 import com.lakeserl.mini_banking.ledger.projection.LedgerProjector;
 import com.lakeserl.mini_banking.query.projection.BalanceProjector;
 import com.lakeserl.mini_banking.query.projection.TransactionHistoryProjector;
@@ -44,7 +45,7 @@ public class ProjectionRebuildService {
 	private static final Logger log = LoggerFactory.getLogger(ProjectionRebuildService.class);
 
 	public static final int DEFAULT_BATCH_SIZE = 500;
-	private static final long REBUILD_ADVISORY_LOCK_KEY = 7283910465192837465L;
+	public static final long REBUILD_ADVISORY_LOCK_KEY = JournalPostingService.GL_REBUILD_ADVISORY_LOCK_KEY;
 	private static final String TRY_ADVISORY_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(?)";
 
 	public record RebuildResult(long eventsReplayed, long durationMs, Instant completedAt) {
@@ -56,21 +57,21 @@ public class ProjectionRebuildService {
 		}
 	}
 
-	// DELETE FROM avoids PG16 sequence-ownership failures on TRUNCATE ... RESTART IDENTITY under least-privilege app roles.
+	// Only disposable read-model tables are cleared; immutable journal_entries/journal_lines are never deleted.
 	private static final List<String> CLEAR_PROJECTION_TABLES_SQL = List.of(
-			"DELETE FROM ledger_entries",
 			"DELETE FROM wallet_balances",
 			"DELETE FROM transaction_history",
 			"DELETE FROM daily_reports");
 
 	private static final String DELETE_PROCESSED_SQL = """
-			DELETE FROM processed_events WHERE consumer_group IN (?, ?, ?)
+			DELETE FROM processed_events WHERE consumer_group IN (?, ?)
 			""";
 
 	private final EventStore eventStore;
 	private final JdbcTemplate jdbc;
 	private final TransactionTemplate rebuildTx;
 	private final LedgerProjector ledgerProjector;
+	private final JournalPostingService journalPostingService;
 	private final BalanceProjector balanceProjector;
 	private final TransactionHistoryProjector txHistoryProjector;
 	private final ObjectProvider<KafkaListenerEndpointRegistry> listenerRegistryProvider;
@@ -79,11 +80,13 @@ public class ProjectionRebuildService {
 	private final AtomicBoolean running = new AtomicBoolean(false);
 	private final AtomicReference<Instant> lastCompletedAt = new AtomicReference<>();
 
+	@org.springframework.beans.factory.annotation.Autowired
 	public ProjectionRebuildService(
 			EventStore eventStore,
 			JdbcTemplate jdbc,
 			TransactionTemplate tx,
 			LedgerProjector ledgerProjector,
+			JournalPostingService journalPostingService,
 			BalanceProjector balanceProjector,
 			TransactionHistoryProjector txHistoryProjector,
 			ObjectProvider<KafkaListenerEndpointRegistry> listenerRegistryProvider,
@@ -101,6 +104,7 @@ public class ProjectionRebuildService {
 			this.rebuildTx = tx;
 		}
 		this.ledgerProjector = Objects.requireNonNull(ledgerProjector, "ledgerProjector");
+		this.journalPostingService = Objects.requireNonNull(journalPostingService, "journalPostingService");
 		this.balanceProjector = Objects.requireNonNull(balanceProjector, "balanceProjector");
 		this.txHistoryProjector = Objects.requireNonNull(txHistoryProjector, "txHistoryProjector");
 		this.listenerRegistryProvider = Objects.requireNonNull(listenerRegistryProvider, "listenerRegistryProvider");
@@ -139,7 +143,6 @@ public class ProjectionRebuildService {
 					jdbc.update(sql);
 				}
 				jdbc.update(DELETE_PROCESSED_SQL,
-						ledgerProjector.consumerGroup(),
 						balanceProjector.consumerGroup(),
 						txHistoryProjector.consumerGroup());
 
@@ -156,6 +159,7 @@ public class ProjectionRebuildService {
 						replayed++;
 					}
 				}
+				journalPostingService.recomputeDailyBalances();
 				return replayed;
 			});
 

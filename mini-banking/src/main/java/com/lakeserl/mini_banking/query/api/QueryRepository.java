@@ -31,8 +31,13 @@ import com.lakeserl.mini_banking.query.api.CursorCodec.Cursor;
 @Repository
 public class QueryRepository {
 
-	public record WalletBalanceRow(UUID walletId, UUID ownerId, String currency, long balance, String status,
-			long version, Instant updatedAt) {
+	public record WalletBalanceRow(UUID walletId, UUID ownerId, String currency, long balance,
+			long ledgerBalance, long availableBalance, long holdAmount,
+			String status, long version, Instant updatedAt) {
+		public WalletBalanceRow(UUID walletId, UUID ownerId, String currency, long balance, String status,
+				long version, Instant updatedAt) {
+			this(walletId, ownerId, currency, balance, balance, balance, 0L, status, version, updatedAt);
+		}
 	}
 
 	public record WalletEventSummary(UUID walletId, long maxVersion, Instant maxOccurredAt) {
@@ -52,33 +57,38 @@ public class QueryRepository {
 	}
 
 	private static final String SELECT_BALANCE_SQL = """
-			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			SELECT wallet_id, owner_id, currency, balance, ledger_balance, available_balance, hold_amount,
+			       status, aggregate_version, updated_at
 			FROM wallet_balances
 			WHERE wallet_id = ?
 			""";
 
 	private static final String SELECT_BALANCES_BY_OWNER_SQL = """
-			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			SELECT wallet_id, owner_id, currency, balance, ledger_balance, available_balance, hold_amount,
+			       status, aggregate_version, updated_at
 			FROM wallet_balances
 			WHERE owner_id = ?
 			ORDER BY currency ASC, wallet_id ASC
 			""";
 
 	private static final String SELECT_ALL_BALANCES_SQL = """
-			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			SELECT wallet_id, owner_id, currency, balance, ledger_balance, available_balance, hold_amount,
+			       status, aggregate_version, updated_at
 			FROM wallet_balances
 			ORDER BY wallet_id ASC
 			""";
 
 	private static final String SELECT_BALANCES_FIRST_BATCH_SQL = """
-			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			SELECT wallet_id, owner_id, currency, balance, ledger_balance, available_balance, hold_amount,
+			       status, aggregate_version, updated_at
 			FROM wallet_balances
 			ORDER BY wallet_id ASC
 			LIMIT ?
 			""";
 
 	private static final String SELECT_BALANCES_AFTER_BATCH_SQL = """
-			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			SELECT wallet_id, owner_id, currency, balance, ledger_balance, available_balance, hold_amount,
+			       status, aggregate_version, updated_at
 			FROM wallet_balances
 			WHERE wallet_id > ?
 			ORDER BY wallet_id ASC
@@ -86,7 +96,8 @@ public class QueryRepository {
 			""";
 
 	private static final String SELECT_BALANCES_BY_IDS_SQL = """
-			SELECT wallet_id, owner_id, currency, balance, status, aggregate_version, updated_at
+			SELECT wallet_id, owner_id, currency, balance, ledger_balance, available_balance, hold_amount,
+			       status, aggregate_version, updated_at
 			FROM wallet_balances
 			WHERE wallet_id = ANY(?)
 			""";
@@ -277,6 +288,9 @@ public class QueryRepository {
 			rs.getObject("owner_id", UUID.class),
 			rs.getString("currency"),
 			rs.getLong("balance"),
+			rs.getLong("ledger_balance"),
+			rs.getLong("available_balance"),
+			rs.getLong("hold_amount"),
 			rs.getString("status"),
 			rs.getLong("aggregate_version"),
 			rs.getObject("updated_at", OffsetDateTime.class).toInstant());

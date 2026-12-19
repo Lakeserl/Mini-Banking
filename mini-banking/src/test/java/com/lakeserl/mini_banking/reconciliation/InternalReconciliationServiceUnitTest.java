@@ -10,8 +10,10 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.math.BigInteger;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -31,8 +33,11 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
+import com.lakeserl.mini_banking.ledger.application.ChartOfAccounts;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository;
 import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository.ClearingTxNet;
+import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository.DailyBalanceDrift;
+import com.lakeserl.mini_banking.ledger.projection.LedgerQueryRepository.TxCurrencyKey;
 import com.lakeserl.mini_banking.query.api.QueryRepository;
 import com.lakeserl.mini_banking.query.api.QueryRepository.WalletBalanceRow;
 import com.lakeserl.mini_banking.query.api.QueryRepository.WalletEventSummary;
@@ -69,7 +74,7 @@ class InternalReconciliationServiceUnitTest {
 		when(ledgerQuery.totalDebitMinusCredit()).thenReturn(0L);
 		when(ledgerQuery.unbalancedTransactions()).thenReturn(List.of());
 		when(ledgerQuery.findStaleNonZeroClearingTransactions(anyString(), any())).thenReturn(List.of());
-		when(ledgerQuery.accountNetCreditMinusDebitByTransactions(anyString(), anyCollection())).thenReturn(Map.of());
+		when(ledgerQuery.glAccountNetCreditMinusDebitByTransactions(anyString(), anyCollection())).thenReturn(Map.of());
 		when(sagaStateStore.findStaleInFlightClearingSagas(any())).thenReturn(List.of());
 		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of());
 		when(queryRepository.findBalancesBatch(any(), eq(InternalReconciliationService.DEFAULT_WALLET_BATCH_SIZE)))
@@ -94,14 +99,14 @@ class InternalReconciliationServiceUnitTest {
 		replayed.markCommitted();
 
 		Instant oldTime = NOW.minusSeconds(600);
-		when(ledgerQuery.findStaleNonZeroClearingTransactions("TRANSFER_CLEARING", NOW.minusSeconds(300)))
+		when(ledgerQuery.findStaleNonZeroClearingTransactions(ChartOfAccounts.TRANSFER_CLEARING, NOW.minusSeconds(300)))
 				.thenReturn(List.of(new ClearingTxNet(inFlightTx, 100_000L, oldTime)));
 		when(sagaStateStore.findStaleInFlightClearingSagas(NOW.minusSeconds(300)))
 				.thenReturn(List.of(new InFlightClearingSaga(inFlightTx, 100_000L, TransferStatus.DEBITED, oldTime)));
 		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of(inFlightTx,
 				sagaSummary(inFlightTx, 100_000L, TransferStatus.DEBITED, oldTime)));
-		when(ledgerQuery.accountNetCreditMinusDebitByTransactions(eq("TRANSFER_CLEARING"), anyCollection()))
-				.thenReturn(Map.of(inFlightTx, 100_000L));
+		when(ledgerQuery.glAccountNetCreditMinusDebitByTransactions(eq(ChartOfAccounts.TRANSFER_CLEARING), anyCollection()))
+				.thenReturn(Map.of(new TxCurrencyKey(inFlightTx, "VND"), BigInteger.valueOf(100_000L)));
 		when(queryRepository.findWalletEventSummariesBatch(null, InternalReconciliationService.DEFAULT_WALLET_BATCH_SIZE))
 				.thenReturn(List.of(new WalletEventSummary(walletId, 2L, NOW)));
 		when(queryRepository.findBalancesByIds(anyCollection()))
@@ -130,7 +135,7 @@ class InternalReconciliationServiceUnitTest {
 		when(ledgerQuery.totalDebitMinusCredit()).thenReturn(10_000L);
 		when(ledgerQuery.unbalancedTransactions()).thenReturn(List.of(badTxId));
 		// Direction A: stale non-zero ledger tx with COMPLETED saga (expected 0 != 50k)
-		when(ledgerQuery.findStaleNonZeroClearingTransactions("TRANSFER_CLEARING", NOW.minusSeconds(300)))
+		when(ledgerQuery.findStaleNonZeroClearingTransactions(ChartOfAccounts.TRANSFER_CLEARING, NOW.minusSeconds(300)))
 				.thenReturn(List.of(new ClearingTxNet(staleLedgerTx, 50_000L, oldTime)));
 		// Direction B: stale DEBITED saga whose ledger debit was lost (.DLT -> ledger net 0 != 80k)
 		when(sagaStateStore.findStaleInFlightClearingSagas(NOW.minusSeconds(300)))
@@ -138,8 +143,8 @@ class InternalReconciliationServiceUnitTest {
 		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of(
 				staleLedgerTx, sagaSummary(staleLedgerTx, 50_000L, TransferStatus.COMPLETED, oldTime),
 				missingLedgerSagaTx, sagaSummary(missingLedgerSagaTx, 80_000L, TransferStatus.DEBITED, oldTime)));
-		when(ledgerQuery.accountNetCreditMinusDebitByTransactions(eq("TRANSFER_CLEARING"), anyCollection()))
-				.thenReturn(Map.of(staleLedgerTx, 50_000L));
+		when(ledgerQuery.glAccountNetCreditMinusDebitByTransactions(eq(ChartOfAccounts.TRANSFER_CLEARING), anyCollection()))
+				.thenReturn(Map.of(new TxCurrencyKey(staleLedgerTx, "VND"), BigInteger.valueOf(50_000L)));
 		when(queryRepository.findWalletEventSummariesBatch(null, InternalReconciliationService.DEFAULT_WALLET_BATCH_SIZE))
 				.thenReturn(List.of(new WalletEventSummary(walletId, 2L, NOW)));
 		when(queryRepository.findBalancesByIds(anyCollection()))
@@ -155,9 +160,9 @@ class InternalReconciliationServiceUnitTest {
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.INVARIANT_VIOLATION),
 				eq("INVARIANT_VIOLATION:TX:" + badTxId), anyString(), eq(NOW));
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
-				eq("CLEARING_NON_ZERO:TX:" + staleLedgerTx), anyString(), eq(NOW));
+				eq("CLEARING_NON_ZERO:TX:" + staleLedgerTx + ":VND"), anyString(), eq(NOW));
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
-				eq("CLEARING_NON_ZERO:TX:" + missingLedgerSagaTx), anyString(), eq(NOW));
+				eq("CLEARING_NON_ZERO:TX:" + missingLedgerSagaTx + ":VND"), anyString(), eq(NOW));
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.BALANCE_MISMATCH),
 				eq("BALANCE_MISMATCH:" + walletId), anyString(), eq(NOW));
 		verify(walletRepository, never()).save(any());
@@ -165,23 +170,28 @@ class InternalReconciliationServiceUnitTest {
 
 	@Test
 	void autoResolvesOpenClearingIssueOnlyWhenExplicitlyConfirmedCleanNeverWhenMaskedByGrace() {
-		UUID cleanTx = UUID.randomUUID();
+		UUID cleanLegacyTx = UUID.randomUUID();
+		UUID cleanUsdTx = UUID.randomUUID();
 		UUID stillBrokenButFreshTx = UUID.randomUUID();
-		String cleanKey = "CLEARING_NON_ZERO:TX:" + cleanTx;
-		String stillBrokenKey = "CLEARING_NON_ZERO:TX:" + stillBrokenButFreshTx;
+		String cleanLegacyKey = "CLEARING_NON_ZERO:TX:" + cleanLegacyTx;
+		String cleanUsdKey = "CLEARING_NON_ZERO:TX:" + cleanUsdTx + ":USD";
+		String stillBrokenKey = "CLEARING_NON_ZERO:TX:" + stillBrokenButFreshTx + ":VND";
 
 		when(issueRepository.findOpenDedupeKeysByType(ReconciliationIssueType.CLEARING_NON_ZERO))
-				.thenReturn(List.of(cleanKey, stillBrokenKey));
+				.thenReturn(List.of(cleanLegacyKey, cleanUsdKey, stillBrokenKey));
 		// Neither tx appears in stale query (stillBrokenButFreshTx had a fresh ledger entry pushing MAX(occurred_at) inside grace)
-		when(ledgerQuery.accountNetCreditMinusDebitByTransactions(eq("TRANSFER_CLEARING"), anyCollection()))
-				.thenReturn(Map.of(stillBrokenButFreshTx, 25_000L));
+		when(ledgerQuery.glAccountNetCreditMinusDebitByTransactions(eq(ChartOfAccounts.TRANSFER_CLEARING), anyCollection()))
+				.thenReturn(Map.of(new TxCurrencyKey(stillBrokenButFreshTx, "VND"), BigInteger.valueOf(25_000L)));
 		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of(
-				cleanTx, sagaSummary(cleanTx, 10_000L, TransferStatus.COMPLETED, NOW.minusSeconds(10)),
+				cleanLegacyTx, sagaSummary(cleanLegacyTx, 10_000L, TransferStatus.COMPLETED, NOW.minusSeconds(10)),
+				cleanUsdTx, sagaSummary(cleanUsdTx, 5_000L, Currency.USD, TransferStatus.COMPLETED, NOW.minusSeconds(10)),
 				stillBrokenButFreshTx, sagaSummary(stillBrokenButFreshTx, 25_000L, TransferStatus.COMPLETED, NOW.minusSeconds(10))));
 
 		service.run();
 
-		verify(issueRepository).resolveOpenByDedupeKey(eq(cleanKey),
+		verify(issueRepository).resolveOpenByDedupeKey(eq(cleanLegacyKey),
+				eq(BankReconciliationService.AUTO_RESOLVED_BY), anyString(), eq(NOW));
+		verify(issueRepository).resolveOpenByDedupeKey(eq(cleanUsdKey),
 				eq(BankReconciliationService.AUTO_RESOLVED_BY), anyString(), eq(NOW));
 		verify(issueRepository, never()).resolveOpenByDedupeKey(eq(stillBrokenKey), anyString(), anyString(), any());
 	}
@@ -582,10 +592,10 @@ class InternalReconciliationServiceUnitTest {
 				new ClearingTxNet(txCompletedRecent, 100_000L, stale),
 				new ClearingTxNet(txReversedRecent, 50_000L, stale),
 				new ClearingTxNet(txCompletedStale, 75_000L, stale)));
-		when(ledgerQuery.accountNetCreditMinusDebitByTransactions(anyString(), anyCollection())).thenReturn(Map.of(
-				txCompletedRecent, 100_000L,
-				txReversedRecent, 50_000L,
-				txCompletedStale, 75_000L));
+		when(ledgerQuery.glAccountNetCreditMinusDebitByTransactions(anyString(), anyCollection())).thenReturn(Map.of(
+				new TxCurrencyKey(txCompletedRecent, "VND"), BigInteger.valueOf(100_000L),
+				new TxCurrencyKey(txReversedRecent, "VND"), BigInteger.valueOf(50_000L),
+				new TxCurrencyKey(txCompletedStale, "VND"), BigInteger.valueOf(75_000L)));
 		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of(
 				txCompletedRecent, sagaSummary(txCompletedRecent, 100_000L, TransferStatus.COMPLETED, recent),
 				txReversedRecent, sagaSummary(txReversedRecent, 50_000L, TransferStatus.REVERSED, recent),
@@ -596,11 +606,44 @@ class InternalReconciliationServiceUnitTest {
 
 		assertThat(result.issuesOpened()).isEqualTo(1);
 		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
-				eq("CLEARING_NON_ZERO:TX:" + txCompletedStale), anyString(), eq(NOW));
+				eq("CLEARING_NON_ZERO:TX:" + txCompletedStale + ":VND"), anyString(), eq(NOW));
 		verify(issueRepository, never()).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
-				eq("CLEARING_NON_ZERO:TX:" + txCompletedRecent), anyString(), any());
+				eq("CLEARING_NON_ZERO:TX:" + txCompletedRecent + ":VND"), anyString(), any());
 		verify(issueRepository, never()).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
-				eq("CLEARING_NON_ZERO:TX:" + txReversedRecent), anyString(), any());
+				eq("CLEARING_NON_ZERO:TX:" + txReversedRecent + ":VND"), anyString(), any());
+	}
+
+	@Test
+	void detectsClearingCurrencyMismatchAndDailyBalanceLineCountDrift() {
+		UUID mismatchTx = UUID.randomUUID();
+		Instant stale = NOW.minusSeconds(600);
+
+		when(ledgerQuery.findStaleNonZeroClearingTransactions(ChartOfAccounts.TRANSFER_CLEARING, NOW.minusSeconds(300)))
+				.thenReturn(List.of(new ClearingTxNet(mismatchTx, "USD", BigInteger.valueOf(5_000L), stale)));
+		when(sagaStateStore.findStaleInFlightClearingSagas(NOW.minusSeconds(300)))
+				.thenReturn(List.of(new InFlightClearingSaga(mismatchTx, 5_000L, Currency.VND, TransferStatus.DEBITED, stale)));
+		when(ledgerQuery.glAccountNetCreditMinusDebitByTransactions(eq(ChartOfAccounts.TRANSFER_CLEARING), anyCollection()))
+				.thenReturn(Map.of(new TxCurrencyKey(mismatchTx, "USD"), BigInteger.valueOf(5_000L)));
+		when(sagaStateStore.findByIds(anyCollection())).thenReturn(Map.of(
+				mismatchTx, sagaSummary(mismatchTx, 5_000L, Currency.VND, TransferStatus.DEBITED, stale)));
+		when(ledgerQuery.findGlDailyBalanceMismatches()).thenReturn(List.of(
+				new DailyBalanceDrift("2010", "VND", LocalDate.of(2026, 11, 21),
+						BigInteger.valueOf(100_000L), BigInteger.valueOf(100_000L),
+						BigInteger.valueOf(100_000L), BigInteger.valueOf(100_000L),
+						3L, 2L)));
+		when(issueRepository.openIfAbsent(any(), anyString(), anyString(), eq(NOW))).thenReturn(true);
+
+		InternalReconciliationService.ReconciliationRunResult result = service.run();
+
+		assertThat(result.issuesOpened()).isEqualTo(3);
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
+				eq("CLEARING_NON_ZERO:TX:" + mismatchTx + ":USD"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.CLEARING_NON_ZERO),
+				eq("CLEARING_NON_ZERO:TX:" + mismatchTx + ":VND"), anyString(), eq(NOW));
+		verify(issueRepository).openIfAbsent(eq(ReconciliationIssueType.INVARIANT_VIOLATION),
+				eq("GL_DAILY_PARITY:2010:VND:2026-11-21"),
+				org.mockito.ArgumentMatchers.argThat(json -> json.contains("\"linesCount\"") && json.contains("\"dailyCount\"")),
+				eq(NOW));
 	}
 
 	@Test
@@ -642,7 +685,11 @@ class InternalReconciliationServiceUnitTest {
 	}
 
 	private static TransferSagaSummary sagaSummary(UUID id, long amount, TransferStatus status, Instant ts) {
-		return new TransferSagaSummary(id, UUID.randomUUID(), UUID.randomUUID(), amount, Currency.VND,
+		return sagaSummary(id, amount, Currency.VND, status, ts);
+	}
+
+	private static TransferSagaSummary sagaSummary(UUID id, long amount, Currency currency, TransferStatus status, Instant ts) {
+		return new TransferSagaSummary(id, UUID.randomUUID(), UUID.randomUUID(), amount, currency,
 				TransferType.STANDARD, null, status, 0, null, ts, ts);
 	}
 }

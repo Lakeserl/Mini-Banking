@@ -25,6 +25,14 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import com.lakeserl.mini_banking.deposit.domain.exceptions.DuplicateBankReferenceException;
+import com.lakeserl.mini_banking.ledger.api.AdminGlController.PeriodCloseBlockedException;
+import com.lakeserl.mini_banking.ledger.application.ReversalService.InvalidJournalReversalException;
+import com.lakeserl.mini_banking.ledger.domain.AccountingPeriod.AccountingPeriodNotFoundException;
+import com.lakeserl.mini_banking.ledger.domain.DuplicateReversalException;
+import com.lakeserl.mini_banking.ledger.domain.GlAccountNotFoundException;
+import com.lakeserl.mini_banking.ledger.domain.JournalEntryRequest.UnbalancedJournalException;
+import com.lakeserl.mini_banking.ledger.domain.JournalNotFoundException;
+import com.lakeserl.mini_banking.ledger.domain.PeriodClosedException;
 import com.lakeserl.mini_banking.query.rebuild.ProjectionRebuildService.RebuildInProgressException;
 import com.lakeserl.mini_banking.reconciliation.ReconciliationIssueRepository.ReconciliationIssueAlreadyResolvedException;
 import com.lakeserl.mini_banking.reconciliation.ReconciliationIssueRepository.ReconciliationIssueNotFoundException;
@@ -120,6 +128,54 @@ public class ApiExceptionHandler {
 	ResponseEntity<ErrorResponse> handleReconAlreadyResolved(ReconciliationIssueAlreadyResolvedException ex) {
 		return ResponseEntity.status(HttpStatus.CONFLICT)
 				.body(new ErrorResponse("RECONCILIATION_ISSUE_ALREADY_RESOLVED", ex.getMessage()));
+	}
+
+	@ExceptionHandler(JournalNotFoundException.class)
+	ResponseEntity<ErrorResponse> handleJournalNotFound(JournalNotFoundException ex) {
+		return ResponseEntity.status(HttpStatus.NOT_FOUND)
+				.body(new ErrorResponse("JOURNAL_NOT_FOUND", ex.getMessage()));
+	}
+
+	@ExceptionHandler(GlAccountNotFoundException.class)
+	ResponseEntity<ErrorResponse> handleGlAccountNotFound(GlAccountNotFoundException ex) {
+		return ResponseEntity.status(HttpStatus.NOT_FOUND)
+				.body(new ErrorResponse("GL_ACCOUNT_NOT_FOUND", ex.getMessage()));
+	}
+
+	@ExceptionHandler(AccountingPeriodNotFoundException.class)
+	ResponseEntity<ErrorResponse> handleAccountingPeriodNotFound(AccountingPeriodNotFoundException ex) {
+		return ResponseEntity.status(HttpStatus.NOT_FOUND)
+				.body(new ErrorResponse("ACCOUNTING_PERIOD_NOT_FOUND", ex.getMessage()));
+	}
+
+	@ExceptionHandler(PeriodClosedException.class)
+	ResponseEntity<ErrorResponse> handlePeriodClosed(PeriodClosedException ex) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(new ErrorResponse("PERIOD_CLOSED", ex.getMessage()));
+	}
+
+	@ExceptionHandler(DuplicateReversalException.class)
+	ResponseEntity<ErrorResponse> handleDuplicateReversal(DuplicateReversalException ex) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(new ErrorResponse("DUPLICATE_REVERSAL", ex.getMessage()));
+	}
+
+	@ExceptionHandler(InvalidJournalReversalException.class)
+	ResponseEntity<ErrorResponse> handleInvalidJournalReversal(InvalidJournalReversalException ex) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(new ErrorResponse("INVALID_JOURNAL_REVERSAL", ex.getMessage()));
+	}
+
+	@ExceptionHandler(PeriodCloseBlockedException.class)
+	ResponseEntity<ErrorResponse> handlePeriodCloseBlocked(PeriodCloseBlockedException ex) {
+		return ResponseEntity.status(HttpStatus.CONFLICT)
+				.body(new ErrorResponse("PERIOD_CLOSE_BLOCKED", ex.getMessage()));
+	}
+
+	@ExceptionHandler(UnbalancedJournalException.class)
+	ResponseEntity<ErrorResponse> handleUnbalancedJournal(UnbalancedJournalException ex) {
+		return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+				.body(new ErrorResponse("UNBALANCED_JOURNAL", ex.getMessage()));
 	}
 
 	@ExceptionHandler(InsufficientFundsException.class)

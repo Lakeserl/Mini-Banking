@@ -72,7 +72,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
 				eq(Boolean.class),
 				eq(transferId))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), eq("VND")))
 				.thenReturn(150_000_000L);
 		ArgumentCaptor<String> insertSqlCaptor = ArgumentCaptor.forClass(String.class);
 		when(jdbc.update(insertSqlCaptor.capture(), any(), any(), any(), any(), any(), any(), any(), any()))
@@ -96,7 +96,8 @@ class TransferSagaStateStoreUnitTest {
 		order.verify(jdbc).queryForObject(
 				contains("COALESCE(SUM(amount), 0)"),
 				eq(Long.class),
-				eq(source));
+				eq(source),
+				eq("VND"));
 		order.verify(jdbc).update(
 				contains("ON CONFLICT (transfer_id) DO NOTHING"),
 				eq(transferId),
@@ -118,7 +119,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("SELECT EXISTS (SELECT 1 FROM transfer_saga_state WHERE transfer_id = ?)"),
 				eq(Boolean.class),
 				eq(transferId))).thenReturn(true);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), eq("VND")))
 				.thenReturn(50_000_000L);
 
 		boolean inserted = store.insertInitiated(transferId, source, UUID.randomUUID(),
@@ -129,7 +130,7 @@ class TransferSagaStateStoreUnitTest {
 				eq("SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))"),
 				any(RowMapper.class),
 				eq(source.toString()));
-		verify(jdbc, never()).queryForObject(anyString(), eq(Long.class), any());
+		verify(jdbc, never()).queryForObject(anyString(), eq(Long.class), any(), any());
 		verify(jdbc, never()).update(anyString(), any(Object[].class));
 	}
 
@@ -138,7 +139,7 @@ class TransferSagaStateStoreUnitTest {
 	void insertInitiatedStandardRejectsWhenDailyLimitExceededWithoutInserting() {
 		UUID source = UUID.randomUUID();
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), eq("VND")))
 				.thenReturn(150_000_001L);
 
 		assertThatThrownBy(() -> store.insertInitiated(UUID.randomUUID(), source, UUID.randomUUID(),
@@ -154,7 +155,7 @@ class TransferSagaStateStoreUnitTest {
 	void insertInitiatedStandardProtectsAgainstLongOverflowWithMathAddExact() {
 		UUID source = UUID.randomUUID();
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source)))
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(source), eq("VND")))
 				.thenReturn(Long.MAX_VALUE - 5L);
 
 		assertThatThrownBy(() -> store.insertInitiated(UUID.randomUUID(), source, UUID.randomUUID(),
@@ -241,7 +242,7 @@ class TransferSagaStateStoreUnitTest {
 	@Test
 	void insertInitiatedReturnsFalseWhenOnConflictDoNothingUpdatesZeroRows() {
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), any())).thenReturn(0L);
+		when(jdbc.queryForObject(anyString(), eq(Long.class), any(), any())).thenReturn(0L);
 		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenReturn(0);
 
@@ -255,7 +256,7 @@ class TransferSagaStateStoreUnitTest {
 	void insertInitiatedRethrowsUnrecognizedDuplicateKeyException() {
 		DuplicateKeyException dup = duplicateKeyForConstraint("some_other_constraint");
 		when(jdbc.queryForObject(anyString(), eq(Boolean.class), any(UUID.class))).thenReturn(false);
-		when(jdbc.queryForObject(anyString(), eq(Long.class), any())).thenReturn(0L);
+		when(jdbc.queryForObject(anyString(), eq(Long.class), any(), any())).thenReturn(0L);
 		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any()))
 				.thenThrow(dup);
 
@@ -265,11 +266,17 @@ class TransferSagaStateStoreUnitTest {
 	}
 
 	@Test
-	void insertInitiatedRejectsNonVndCurrencyAndDeclaresMandatoryTransactionPropagation() throws Exception {
-		assertThatThrownBy(() -> store.insertInitiated(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-				new Money(100L, Currency.USD), TransferType.STANDARD, null, 200_000_000L))
-				.isInstanceOf(IllegalArgumentException.class)
-				.hasMessageContaining("VND");
+	void insertInitiatedSupportsMultiCurrencyDailyLimitAndDeclaresMandatoryTransactionPropagation() throws Exception {
+		UUID txId = UUID.randomUUID();
+		UUID src = UUID.randomUUID();
+		UUID dst = UUID.randomUUID();
+		when(jdbc.queryForObject(anyString(), eq(Boolean.class), eq(txId))).thenReturn(false);
+		when(jdbc.queryForObject(anyString(), eq(Long.class), eq(src), eq("USD"))).thenReturn(500L);
+		when(jdbc.update(anyString(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(1);
+
+		assertThat(store.insertInitiated(txId, src, dst, new Money(100L, Currency.USD),
+				TransferType.STANDARD, null, 1000L)).isTrue();
+		verify(jdbc).queryForObject(contains("AND currency = ?"), eq(Long.class), eq(src), eq("USD"));
 
 		Method method = TransferSagaStateStore.class.getMethod("insertInitiated",
 				UUID.class, UUID.class, UUID.class, Money.class, TransferType.class, UUID.class, long.class);
@@ -456,7 +463,7 @@ class TransferSagaStateStoreUnitTest {
 	void sumOutgoingLast24HoursHandlesNullAsZeroAndFiltersStandardStatuses() {
 		UUID source = UUID.randomUUID();
 		ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
-		when(jdbc.queryForObject(sqlCaptor.capture(), eq(Long.class), eq(source)))
+		when(jdbc.queryForObject(sqlCaptor.capture(), eq(Long.class), eq(source), eq("VND")))
 				.thenReturn(null);
 
 		long total = store.sumOutgoingLast24Hours(source);
@@ -464,6 +471,7 @@ class TransferSagaStateStoreUnitTest {
 		assertThat(total).isZero();
 		String sql = sqlCaptor.getValue();
 		assertThat(sql).contains("COALESCE(SUM(amount), 0)");
+		assertThat(sql).contains("AND currency = ?");
 		assertThat(sql).contains("transfer_type = 'STANDARD'");
 		assertThat(sql).contains("status IN ('INITIATED', 'DEBITED', 'COMPLETED')");
 		assertThat(sql).contains("created_at >= now() - interval '24 hours'");

@@ -5,7 +5,6 @@ import java.util.Objects;
 import java.util.UUID;
 
 import com.lakeserl.mini_banking.shared.domain.AggregateRoot;
-import com.lakeserl.mini_banking.shared.domain.Currency;
 import com.lakeserl.mini_banking.shared.domain.DeterministicIds;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
 import com.lakeserl.mini_banking.shared.domain.Money;
@@ -49,9 +48,6 @@ public final class Transfer extends AggregateRoot {
 		Objects.requireNonNull(destinationWalletId, "destinationWalletId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
 		Objects.requireNonNull(type, "type must not be null");
-		if (amount.currency() != Currency.VND) {
-			throw new IllegalArgumentException("Unsupported transfer currency: " + amount.currency());
-		}
 		if (!amount.isPositive()) {
 			throw new InvalidAmountException("Transfer amount must be positive but was " + amount.amount());
 		}
@@ -216,7 +212,7 @@ public final class Transfer extends AggregateRoot {
 						"TransferInitiated.destinationWalletId must not be null");
 				Objects.requireNonNull(e.amount(), "TransferInitiated.amount must not be null");
 				Objects.requireNonNull(e.type(), "TransferInitiated.type must not be null");
-				if (e.amount().currency() != Currency.VND || !e.amount().isPositive()) {
+				if (e.amount().currency() == null || !e.amount().isPositive()) {
 					throw new IllegalStateException("TransferInitiated amount violates transfer invariants");
 				}
 				if (e.sourceWalletId().equals(e.destinationWalletId())) {

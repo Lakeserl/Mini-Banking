@@ -42,6 +42,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import com.lakeserl.mini_banking.deposit.domain.events.DepositConfirmed;
 import com.lakeserl.mini_banking.deposit.domain.events.DepositRequested;
+import com.lakeserl.mini_banking.ledger.application.JournalPostingService;
 import com.lakeserl.mini_banking.ledger.projection.LedgerProjector;
 import com.lakeserl.mini_banking.query.projection.BalanceProjector;
 import com.lakeserl.mini_banking.query.projection.TransactionHistoryProjector;
@@ -60,6 +61,7 @@ class ProjectionRebuildServiceUnitTest {
 	private JdbcTemplate jdbc;
 	private TransactionTemplate tx;
 	private LedgerProjector ledgerProjector;
+	private JournalPostingService journalPostingService;
 	private BalanceProjector balanceProjector;
 	private TransactionHistoryProjector txHistoryProjector;
 	private KafkaListenerEndpointRegistry registry;
@@ -80,6 +82,7 @@ class ProjectionRebuildServiceUnitTest {
 		});
 		ledgerProjector = mock(LedgerProjector.class);
 		when(ledgerProjector.consumerGroup()).thenReturn(LedgerProjector.DEFAULT_CONSUMER_GROUP);
+		journalPostingService = mock(JournalPostingService.class);
 		balanceProjector = mock(BalanceProjector.class);
 		when(balanceProjector.consumerGroup()).thenReturn(BalanceProjector.DEFAULT_CONSUMER_GROUP);
 		txHistoryProjector = mock(TransactionHistoryProjector.class);
@@ -94,8 +97,8 @@ class ProjectionRebuildServiceUnitTest {
 		when(provider.getIfAvailable()).thenReturn(registry);
 
 		Clock fixedClock = Clock.fixed(Instant.parse("2026-11-21T10:00:00Z"), ZoneOffset.UTC);
-		service = new ProjectionRebuildService(eventStore, jdbc, tx, ledgerProjector, balanceProjector,
-				txHistoryProjector, provider, fixedClock, 2);
+		service = new ProjectionRebuildService(eventStore, jdbc, tx, ledgerProjector, journalPostingService,
+				balanceProjector, txHistoryProjector, provider, fixedClock, 2);
 	}
 
 	@Test
@@ -127,15 +130,13 @@ class ProjectionRebuildServiceUnitTest {
 		assertThat(result.completedAt()).isEqualTo(Instant.parse("2026-11-21T10:00:00Z"));
 		verify(tx, times(1)).execute(any(TransactionCallback.class));
 
-		InOrder order = inOrder(container, jdbc, ledgerProjector, balanceProjector, txHistoryProjector);
+		InOrder order = inOrder(container, jdbc, ledgerProjector, balanceProjector, txHistoryProjector, journalPostingService);
 		order.verify(container).stop();
 		order.verify(jdbc).queryForObject(contains("pg_try_advisory_xact_lock"), eq(Boolean.class), anyLong());
-		order.verify(jdbc).update("DELETE FROM ledger_entries");
 		order.verify(jdbc).update("DELETE FROM wallet_balances");
 		order.verify(jdbc).update("DELETE FROM transaction_history");
 		order.verify(jdbc).update("DELETE FROM daily_reports");
 		order.verify(jdbc).update(contains("DELETE FROM processed_events"),
-				eq(LedgerProjector.DEFAULT_CONSUMER_GROUP),
 				eq(BalanceProjector.DEFAULT_CONSUMER_GROUP),
 				eq(TransactionHistoryProjector.DEFAULT_CONSUMER_GROUP));
 		order.verify(ledgerProjector).project(e1.storedEvent().eventId(), e1.storedEvent().event(), t1);
@@ -148,7 +149,10 @@ class ProjectionRebuildServiceUnitTest {
 				t1.plusSeconds(2));
 		order.verify(txHistoryProjector).project(e4.storedEvent().eventId(), e4.storedEvent().event(),
 				t1.plusSeconds(3));
+		order.verify(journalPostingService).recomputeDailyBalances();
 		order.verify(container).start();
+		verify(jdbc, never()).update(contains("journal_entries"));
+		verify(jdbc, never()).update(contains("journal_lines"));
 		verify(jdbc, never()).execute(anyString());
 	}
 

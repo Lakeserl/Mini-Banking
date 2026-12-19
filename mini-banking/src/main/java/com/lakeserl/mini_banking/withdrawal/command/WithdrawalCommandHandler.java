@@ -8,10 +8,12 @@ import java.util.function.Consumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.lakeserl.mini_banking.ledger.application.CurrencyCatalogService;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.BankTransaction;
 import com.lakeserl.mini_banking.mockbank.MockBankGateway.PayoutResult;
@@ -64,7 +66,19 @@ public class WithdrawalCommandHandler {
 	private final EventStore eventStore;
 	private final int maxOptimisticRetries;
 	private final String accountHashPepper;
+	private final CurrencyCatalogService currencyCatalog;
 	private final ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
+
+	public WithdrawalCommandHandler(WithdrawalRepository withdrawalRepository,
+			WalletRepository walletRepository,
+			WalletCommandHandler walletCommandHandler,
+			MockBankGateway mockBankGateway,
+			EventStore eventStore,
+			int maxOptimisticRetries,
+			String accountHashPepper) {
+		this(withdrawalRepository, walletRepository, walletCommandHandler, mockBankGateway,
+				eventStore, maxOptimisticRetries, accountHashPepper, null);
+	}
 
 	@Autowired
 	public WithdrawalCommandHandler(WithdrawalRepository withdrawalRepository,
@@ -73,7 +87,8 @@ public class WithdrawalCommandHandler {
 			MockBankGateway mockBankGateway,
 			EventStore eventStore,
 			@Value("${withdrawal.command.max-optimistic-retries:" + MAX_RETRIES + "}") int maxOptimisticRetries,
-			@Value("${withdrawal.account-hash.pepper}") String accountHashPepper) {
+			@Value("${withdrawal.account-hash.pepper}") String accountHashPepper,
+			ObjectProvider<CurrencyCatalogService> currencyCatalogProvider) {
 		this.withdrawalRepository = Objects.requireNonNull(withdrawalRepository,
 				"withdrawalRepository must not be null");
 		this.walletRepository = Objects.requireNonNull(walletRepository, "walletRepository must not be null");
@@ -88,6 +103,8 @@ public class WithdrawalCommandHandler {
 		Withdrawal.validatePepper(accountHashPepper);
 		this.maxOptimisticRetries = maxOptimisticRetries;
 		this.accountHashPepper = accountHashPepper;
+		CurrencyCatalogService catalog = currencyCatalogProvider != null ? currencyCatalogProvider.getIfAvailable() : null;
+		this.currencyCatalog = catalog != null ? catalog : CurrencyCatalogService.vndOnlyDefault();
 		for (int i = 0; i < LOCK_STRIPES; i++) {
 			locks[i] = new ReentrantLock();
 		}
@@ -107,6 +124,8 @@ public class WithdrawalCommandHandler {
 			if (existingOpt.isPresent()) {
 				return continueExisting(existingOpt.get(), walletId, amount, normalizedAccount);
 			}
+
+			currencyCatalog.requireEnabled(amount.currency());
 
 			Optional<StoredEvent> orphanReversal = eventStore.findEvent(
 					Wallet.creditEventId(Withdrawal.reversalTransactionId(withdrawalId), walletId));

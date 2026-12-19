@@ -5,6 +5,7 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -13,6 +14,7 @@ import javax.crypto.spec.SecretKeySpec;
 
 import com.lakeserl.mini_banking.shared.domain.AggregateRoot;
 import com.lakeserl.mini_banking.shared.domain.Currency;
+import com.lakeserl.mini_banking.shared.domain.CurrencyNotEnabledException;
 import com.lakeserl.mini_banking.shared.domain.DeterministicIds;
 import com.lakeserl.mini_banking.shared.domain.DomainEvent;
 import com.lakeserl.mini_banking.shared.domain.Money;
@@ -28,6 +30,8 @@ import com.lakeserl.mini_banking.withdrawal.domain.events.WithdrawalRequested;
 public final class Withdrawal extends AggregateRoot {
 
 	public static final long MAX_SINGLE_WITHDRAWAL_VND = 50_000_000L;
+	public static final Map<Currency, Long> DEFAULT_MAX_SINGLE_WITHDRAWAL = Map.of(Currency.VND,
+			MAX_SINGLE_WITHDRAWAL_VND);
 	public static final int MIN_BANK_ACCOUNT_LENGTH = 4;
 	public static final int MAX_BANK_ACCOUNT_LENGTH = 64;
 	public static final int MIN_PEPPER_BYTES = 32;
@@ -125,31 +129,41 @@ public final class Withdrawal extends AggregateRoot {
 	}
 
 	public static Withdrawal request(UUID withdrawalId, UUID walletId, Money amount, String bankAccount) {
-		return requestInternal(withdrawalId, walletId, amount, bankAccount, null);
+		return requestInternal(withdrawalId, walletId, amount, bankAccount, null, DEFAULT_MAX_SINGLE_WITHDRAWAL);
 	}
 
 	public static Withdrawal request(UUID withdrawalId, UUID walletId, Money amount, String bankAccount, String pepper) {
 		validatePepper(pepper);
-		return requestInternal(withdrawalId, walletId, amount, bankAccount, pepper);
+		return requestInternal(withdrawalId, walletId, amount, bankAccount, pepper, DEFAULT_MAX_SINGLE_WITHDRAWAL);
+	}
+
+	public static Withdrawal request(UUID withdrawalId, UUID walletId, Money amount, String bankAccount, String pepper,
+			Map<Currency, Long> maxSingleByCurrency) {
+		if (pepper != null) {
+			validatePepper(pepper);
+		}
+		return requestInternal(withdrawalId, walletId, amount, bankAccount, pepper, maxSingleByCurrency);
 	}
 
 	private static Withdrawal requestInternal(UUID withdrawalId, UUID walletId, Money amount, String bankAccount,
-			String pepper) {
+			String pepper, Map<Currency, Long> maxSingleByCurrency) {
 		Objects.requireNonNull(withdrawalId, "withdrawalId must not be null");
 		Objects.requireNonNull(walletId, "walletId must not be null");
 		Objects.requireNonNull(amount, "amount must not be null");
+		Objects.requireNonNull(maxSingleByCurrency, "maxSingleByCurrency must not be null");
 		String normalizedAccount = normalizeBankAccount(bankAccount);
 		validateBankAccountLength(normalizedAccount);
 		String maskedAccount = maskAccount(normalizedAccount);
-		if (amount.currency() != Currency.VND) {
-			throw new IllegalArgumentException("Unsupported withdrawal currency: " + amount.currency());
+		Long maxSingle = maxSingleByCurrency.get(amount.currency());
+		if (maxSingle == null) {
+			throw new CurrencyNotEnabledException(amount.currency());
 		}
 		if (!amount.isPositive()) {
 			throw new InvalidAmountException("Withdrawal amount must be positive but was " + amount.amount());
 		}
-		if (amount.amount() > MAX_SINGLE_WITHDRAWAL_VND) {
+		if (amount.amount() > maxSingle) {
 			throw new TransactionLimitExceededException(
-					"Withdrawal amount exceeds single-transaction limit of " + MAX_SINGLE_WITHDRAWAL_VND + " VND");
+					"Withdrawal amount exceeds single-transaction limit of " + maxSingle + " " + amount.currency());
 		}
 		String accountHash = (pepper != null) ? hmacAccount(withdrawalId, normalizedAccount, pepper) : null;
 		Withdrawal withdrawal = new Withdrawal();
